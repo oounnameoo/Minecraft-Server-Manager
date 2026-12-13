@@ -11,7 +11,6 @@ import {
   getStoredMode,
   getSystemTheme,
   persistMode,
-  resolveTheme,
   setClass,
   type ThemeMode,
 } from '../store/theme';
@@ -28,11 +27,13 @@ const ThemeContext = createContext<ThemeContextValue | null>(null);
 export function ThemeProvider({ children }: { children: ReactNode }) {
   const initialMode = getStoredMode() ?? 'system';
   const [mode, setModeState] = useState<ThemeMode>(initialMode);
-  const [theme, setTheme] = useState<'light' | 'dark'>(resolveTheme());
+  const [theme, setTheme] = useState<'light' | 'dark'>(
+    initialMode === 'system' ? getSystemTheme() : initialMode,
+  );
 
   useEffect(() => {
     setClass(mode);
-    setTheme(resolveTheme());
+    setTheme(mode === 'system' ? getSystemTheme() : mode);
   }, [mode]);
 
   useEffect(() => {

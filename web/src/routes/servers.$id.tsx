@@ -399,28 +399,40 @@ export function ServerDetailRoute() {
       <RequireAuth>
         <AppShell>
           {/* Breadcrumbs */}
-          <div className="mb-6 flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
+          <div className="mb-4 flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
             <Link
               to="/dashboard"
-              className="inline-flex items-center gap-1 transition-colors hover:text-foreground"
+              className="inline-flex items-center gap-1.5 rounded-md px-1.5 py-1 transition-colors hover:bg-secondary hover:text-foreground"
             >
-              <ArrowLeft className="h-4 w-4" /> Servers
+              <ArrowLeft className="h-3.5 w-3.5" /> Servers
             </Link>
-            <span>/</span>
+            <span className="opacity-50">/</span>
             <span className="truncate font-medium text-foreground">{server.name}</span>
           </div>
 
           {/* Hero Header Card */}
-          <div className="mb-7 border-b pb-7">
-            <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+          <div
+            className={`relative mb-6 overflow-hidden rounded-[14px] border bg-card p-5 sm:p-6 before:absolute before:inset-x-0 before:top-0 before:h-[2px] ${
+              isBackingUp || isInstalling
+                ? 'before:bg-sky-500'
+                : state === 'running'
+                  ? 'before:bg-emerald-500'
+                  : state === 'starting' || state === 'stopping'
+                    ? 'before:bg-amber-500'
+                    : state === 'error'
+                      ? 'before:bg-destructive'
+                      : 'before:bg-border'
+            }`}
+          >
+            <div className="flex flex-col gap-5 lg:flex-row lg:items-center lg:justify-between">
               {/* Left specs & title */}
-              <div className="min-w-0 space-y-2">
-                <div className="flex flex-wrap items-center gap-3">
-                  <h1 className="truncate text-2xl font-semibold tracking-tight text-foreground sm:text-3xl">
+              <div className="min-w-0 space-y-3">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <h1 className="truncate text-2xl font-semibold tracking-tight text-foreground sm:text-[1.75rem]">
                     {server.name}
                   </h1>
                   {isBackingUp ? (
-                    <Badge className="border-transparent bg-sky-500/10 text-sky-800 dark:text-sky-300 inline-flex shrink-0 items-center capitalize gap-1.5 font-medium">
+                    <Badge className="inline-flex shrink-0 items-center gap-1.5 rounded-full border-sky-500/30 bg-sky-500/12 px-2.5 py-0.5 text-xs font-medium capitalize text-sky-800 dark:text-sky-300">
                       <Loader2 className="h-3 w-3 animate-spin" />
                       Backing up ({backupProgress?.percent ?? 0}%)
                     </Badge>
@@ -431,7 +443,7 @@ export function ServerDetailRoute() {
                   {server.needs_rebuild && (
                     <span
                       data-testid="header-rebuild-badge"
-                      className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-2.5 py-0.5 text-xs font-medium text-amber-700 dark:text-amber-400"
+                      className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/12 px-2.5 py-0.5 text-xs font-medium text-amber-800 dark:text-amber-300"
                     >
                       <RotateCcw className="h-3 w-3" />
                       Rebuild required
@@ -439,12 +451,14 @@ export function ServerDetailRoute() {
                   )}
                 </div>
 
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-muted-foreground sm:text-sm">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                   {/* Server type & version */}
-                  <span className="inline-flex items-center gap-1 rounded-md bg-muted/60 px-2 py-0.5 font-medium text-foreground">
+                  <span className="inline-flex items-center gap-1.5 rounded-lg border bg-muted/60 px-2.5 py-1 font-medium text-foreground">
                     <Activity className="h-3.5 w-3.5 text-primary" />
-                    <span className="capitalize">{server.server_type}</span> {server.version}
-                    {server.build ? ` #${server.build}` : ''}
+                    <span className="capitalize">{server.server_type}</span>
+                    <span className="font-mono text-xs text-muted-foreground">
+                      {server.version}{server.build ? ` #${server.build}` : ''}
+                    </span>
                   </span>
 
                   {/* Click to copy SRV join address if active */}
@@ -452,18 +466,18 @@ export function ServerDetailRoute() {
                     <button
                       type="button"
                       onClick={copyDnsAddress}
-                      title="Minecraft SRV Join Address — click to copy"
-                      className="inline-flex items-center gap-1.5 rounded-md border border-primary/40 bg-primary/10 px-2.5 py-0.5 text-xs text-primary hover:bg-primary/20 hover:text-primary transition-colors font-medium shadow-2xs"
+                      title="Minecraft SRV join address — click to copy"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-primary/35 bg-accent px-2.5 py-1 text-xs font-medium text-accent-foreground transition-colors hover:bg-accent/80"
                     >
                       <Globe className="h-3.5 w-3.5" />
                       <span className="font-mono font-semibold">{dnsAddress}</span>
                       {copiedDns ? (
-                        <Check className="h-3 w-3 text-emerald-500" />
+                        <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
                       ) : (
                         <Copy className="h-3 w-3 opacity-70" />
                       )}
                       {copiedDns && (
-                        <span className="text-[10px] text-emerald-600 font-semibold">Copied!</span>
+                        <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-300">Copied</span>
                       )}
                     </button>
                   )}
@@ -472,32 +486,32 @@ export function ServerDetailRoute() {
                   <button
                     type="button"
                     onClick={copyAddress}
-                    title={server.host_port > 0 ? "Click to copy host & port" : "Click to copy internal container network address"}
-                    className="inline-flex items-center gap-1.5 rounded-md border bg-muted/30 px-2 py-0.5 text-xs hover:bg-muted hover:text-foreground transition-colors cursor-pointer"
+                    title={server.host_port > 0 ? "Click to copy host and port" : "Click to copy internal container network address"}
+                    className="inline-flex items-center gap-1.5 rounded-lg border bg-muted/60 px-2.5 py-1 text-xs text-foreground transition-colors hover:border-primary/40 hover:bg-accent hover:text-accent-foreground"
                   >
                     <span className="font-mono">
-                      {server.host_port > 0 ? `Port ${server.host_port}` : `Behind Proxy (mcm-${server.id.slice(0, 8)})`}
+                      {server.host_port > 0 ? `Port ${server.host_port}` : `Behind proxy (mcm-${server.id.slice(0, 8)})`}
                     </span>
                     {copiedAddress ? (
-                      <Check className="h-3 w-3 text-emerald-500" />
+                      <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
                     ) : (
-                      <Copy className="h-3 w-3" />
+                      <Copy className="h-3 w-3 opacity-65" />
                     )}
                     {copiedAddress && (
-                      <span className="text-[10px] text-emerald-600 font-semibold">Copied!</span>
+                      <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-300">Copied</span>
                     )}
                   </button>
 
                   {/* RAM limit */}
-                  <span className="inline-flex items-center gap-1">
-                    <HardDrive className="h-3.5 w-3.5" />
-                    {server.ram_mb} MB RAM
+                  <span className="inline-flex items-center gap-1.5 rounded-lg border bg-muted/60 px-2.5 py-1 tabular-nums">
+                    <HardDrive className="h-3.5 w-3.5 text-muted-foreground" />
+                    {(server.ram_mb / 1024).toLocaleString(undefined, { maximumFractionDigits: 1 })} GB RAM
                   </span>
 
                   {/* CPU limit if configured */}
                   {server.cpu_limit > 0 && (
-                    <span className="inline-flex items-center gap-1">
-                      <Cpu className="h-3.5 w-3.5" />
+                    <span className="inline-flex items-center gap-1.5 rounded-lg border bg-muted/60 px-2.5 py-1 tabular-nums">
+                      <Cpu className="h-3.5 w-3.5 text-muted-foreground" />
                       {server.cpu_limit} CPU
                     </span>
                   )}
@@ -506,7 +520,7 @@ export function ServerDetailRoute() {
                   {isRunning && liveUptime && (
                     <span
                       data-testid="server-uptime"
-                      className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-xs text-emerald-700 dark:text-emerald-400 font-medium shadow-2xs"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/12 px-2.5 py-1 text-xs font-medium tabular-nums text-emerald-700 dark:text-emerald-400"
                       title={
                         effectiveStartedAt
                           ? `Started: ${new Date(effectiveStartedAt).toLocaleString()}`
@@ -514,7 +528,7 @@ export function ServerDetailRoute() {
                       }
                     >
                       <Clock className="h-3.5 w-3.5" />
-                      <span className="font-mono font-medium">Uptime: {liveUptime}</span>
+                      <span>Uptime: {liveUptime}</span>
                     </span>
                   )}
                 </div>
@@ -609,10 +623,10 @@ export function ServerDetailRoute() {
             </div>
           </div>
 
-          {hasAvailableUpdate(updateResult) && <div className="mb-5 space-y-3 rounded-lg border bg-card p-4 text-sm">
+          {hasAvailableUpdate(updateResult) && <div className="mb-5 space-y-3 rounded-[14px] border bg-card p-4 text-sm">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="min-w-0 space-y-1">
-                {updateResult?.software?.available && <p className="break-words">Server software: <strong>{updateResult.software.latest_version}{updateResult.software.latest_build ? ` · Build ${updateResult.software.latest_build}` : ''}</strong> available.</p>}
+                {updateResult?.software?.available && <p className="break-words">Server software: <strong>{updateResult.software.latest_version}{updateResult.software.latest_build ? ` (Build ${updateResult.software.latest_build})` : ''}</strong> available.</p>}
                 {!!Object.keys(updateResult?.mods?.updates ?? {}).length && <p>{Object.keys(updateResult?.mods?.updates ?? {}).length} plugin/mod {Object.keys(updateResult?.mods?.updates ?? {}).length === 1 ? 'update' : 'updates'} available.</p>}
                 <p className="text-xs text-muted-foreground">Checked {updateResult?.checked_at ? new Date(updateResult.checked_at).toLocaleString() : ''}. Review compatibility before applying updates.</p>
               </div>
@@ -625,7 +639,7 @@ export function ServerDetailRoute() {
           </div>}
 
           {isBackingUp && (
-            <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-500/30 bg-sky-500/10 p-3.5 text-xs text-sky-900 dark:text-sky-200 font-medium animate-fadeIn">
+            <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-500/30 bg-sky-500/10 p-3.5 text-xs font-medium text-sky-900 dark:text-sky-200">
               <div className="flex items-center gap-2.5 truncate">
                 <Loader2 className="h-4 w-4 animate-spin text-sky-600 dark:text-sky-400 shrink-0" />
                 <span className="truncate">
@@ -669,13 +683,13 @@ export function ServerDetailRoute() {
           {server.needs_rebuild && (
             <div
               data-testid="rebuild-warning-banner"
-              className="mb-5 flex flex-col gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 text-amber-950 dark:border-amber-500/30 dark:bg-amber-950/30 dark:text-amber-200 sm:flex-row sm:items-center sm:justify-between shadow-2xs"
+              className="mb-5 flex flex-col gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 text-amber-950 dark:border-amber-500/30 dark:bg-amber-950/30 dark:text-amber-200 sm:flex-row sm:items-center sm:justify-between"
             >
               <div className="flex items-start gap-3">
                 <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-600 dark:text-amber-400" />
                 <div className="space-y-1 text-sm">
                   <p className="font-semibold text-amber-900 dark:text-amber-200">
-                    Container Rebuild Required
+                    Container rebuild required
                   </p>
                   <p className="text-xs text-amber-800/90 dark:text-amber-300/90">
                     Memory or container settings have changed since this container was provisioned. Rebuild the container to apply your changes.
@@ -732,13 +746,9 @@ export function ServerDetailRoute() {
                     void switchTab(TABS[next].id);
                     document.getElementById(`server-tab-${TABS[next].id}`)?.focus();
                   }}
-                  className={`inline-flex shrink-0 items-center gap-2 border-b-2 px-4 py-3 text-sm font-medium transition-colors ${
-                    isSelected
-                      ? 'border-primary text-primary'
-                      : 'border-transparent text-muted-foreground hover:text-foreground'
-                  }`}
+                  className="inline-flex shrink-0 items-center gap-2 text-sm font-medium"
                 >
-                  <Icon className={`h-4 w-4 ${isSelected ? 'text-primary' : ''}`} />
+                  <Icon className={`h-4 w-4 ${isSelected ? 'text-primary' : 'opacity-80'}`} />
                   <span>{t.label}</span>
                 </button>
               );
@@ -778,7 +788,7 @@ export function ServerDetailRoute() {
           {effectiveTab === 'settings' && (
             <div className="space-y-6">
               <div>
-                <h2 className="text-lg font-semibold tracking-tight">Server Configuration</h2>
+                <h2 className="text-lg font-semibold tracking-tight">Server configuration</h2>
                 <p className="mt-1 text-sm text-muted-foreground">
                   Manage resources, network ports, server software, and server.properties.
                 </p>
@@ -788,7 +798,12 @@ export function ServerDetailRoute() {
                 {can('servers.edit', id) && <ServerSettings
                   key={`${server.name}-${server.ram_mb}-${server.host_port}-${server.needs_rebuild}`}
                   server={server}
-                  onSaved={(s) => setServer(s)}
+                  onSaved={(s) => {
+                    setServer(s);
+                    setStatusState(s.state);
+                    setStatusStartedAt(s.started_at);
+                    if (can('dns.read', id)) void loadDns(id);
+                  }}
                   onRebuild={() => void handleRecreate()}
                   onDnsChanged={(addr) => setDnsAddress(addr)}
                 />}
@@ -801,7 +816,7 @@ export function ServerDetailRoute() {
               </div>
 
               <div className="pt-2">
-                {can('files.read', id) && <PropertiesEditor server={server} />}
+                {can('files.read', id) && <PropertiesEditor key={`${server.id}-${server.host_port}`} server={server} />}
               </div>
             </div>
           )}

@@ -3,8 +3,10 @@ use crate::error::ApiError;
 use crate::servers::{ServerStore, check_server_perm};
 use axum::{
     Extension, Json,
-    extract::{Path, Query, State},
-    response::IntoResponse,
+    body::Body,
+    extract::{Multipart, Path, Query, State},
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
 
@@ -596,4 +598,375 @@ pub async fn handle_world_chunks_reset(
         "reset": reset,
         "recovery_path": "",
     })))
+}
+
+fn validate_world_name(name: &str) -> Result<String, ApiError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed == "."
+    {
+        return Err(ApiError::bad_request("invalid world name"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn update_server_properties_keys(root: &std::path::Path, updates: &[(&str, String)]) -> Result<(), ApiError> {
+    let props_path = root.join("server.properties");
+    let existing = std::fs::read_to_string(&props_path).unwrap_or_default();
+    let mut lines: Vec<String> = existing.lines().map(String::from).collect();
+    for (key, val) in updates {
+        let prefix = format!("{key}=");
+        if let Some(slot) = lines.iter_mut().find(|l| l.starts_with(&prefix)) {
+            *slot = format!("{key}={val}");
+        } else {
+            lines.push(format!("{key}={val}"));
+        }
+    }
+    std::fs::create_dir_all(root).map_err(|e| ApiError::internal(e.to_string()))?;
+    std::fs::write(&props_path, format!("{}\n", lines.join("\n")))
+        .map_err(|e| ApiError::internal(format!("write server.properties: {e}")))?;
+    Ok(())
+}
+
+fn build_world_info(root: &std::path::Path, name: &str, active_world: &str) -> WorldInfo {
+    let path = root.join(name);
+    let has_level = path.join("level.dat").exists();
+    let modified_at = std::fs::metadata(&path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
+        .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+    let (meta, metadata_error) = if has_level {
+        match read_level_dat_meta(&path) {
+            Ok(m) => (m, false),
+            Err(()) => (LevelDatMeta::default(), true),
+        }
+    } else {
+        (LevelDatMeta::default(), false)
+    };
+    WorldInfo {
+        name: name.to_string(),
+        active: name == active_world,
+        generated: has_level,
+        seed: meta.seed,
+        level_type: meta
+            .level_type
+            .unwrap_or_else(|| "minecraft:normal".to_string()),
+        generate_structures: meta.generate_structures.unwrap_or(true),
+        size_bytes: if path.is_dir() { dir_size(&path) } else { 0 },
+        modified_at,
+        version: meta.version,
+        metadata_error,
+        has_level_dat: has_level,
+        dimensions: vec![WorldDimension {
+            id: name.to_string(),
+            name: "Overworld".to_string(),
+            regions: count_mca_files(&path.join("region")),
+        }],
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WorldInputReq {
+    pub name: String,
+    #[serde(default)]
+    pub seed: String,
+    #[serde(default = "default_level_type")]
+    pub level_type: String,
+    #[serde(default = "default_gen_structures")]
+    pub generate_structures: bool,
+}
+
+fn default_level_type() -> String {
+    "minecraft:normal".to_string()
+}
+
+fn default_gen_structures() -> bool {
+    true
+}
+
+pub async fn handle_create_world(
+    State(store): State<ServerStore>,
+    Extension(user): Extension<User>,
+    Path(id): Path<String>,
+    Json(req): Json<WorldInputReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    check_server_perm(&user, &id, "worlds.manage")?;
+    let _ = store.get(&id)?;
+    if store.runtime.is_running(&id).await {
+        return Err(ApiError::conflict(
+            "server_running",
+            "Stop the server before creating a world.",
+        ));
+    }
+    let name = validate_world_name(&req.name)?;
+    let root = store.server_dir(&id);
+    let world_dir = root.join(&name);
+    std::fs::create_dir_all(&world_dir)
+        .map_err(|e| ApiError::internal(format!("create world dir: {e}")))?;
+    update_server_properties_keys(
+        &root,
+        &[
+            ("level-name", name.clone()),
+            ("level-seed", req.seed.trim().to_string()),
+            ("level-type", req.level_type.trim().to_string()),
+            (
+                "generate-structures",
+                if req.generate_structures {
+                    "true".to_string()
+                } else {
+                    "false".to_string()
+                },
+            ),
+        ],
+    )?;
+    let info = build_world_info(&root, &name, &name);
+    Ok((StatusCode::CREATED, Json(info)))
+}
+
+pub async fn handle_update_world(
+    State(store): State<ServerStore>,
+    Extension(user): Extension<User>,
+    Path((id, name)): Path<(String, String)>,
+    Json(req): Json<WorldInputReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    check_server_perm(&user, &id, "worlds.manage")?;
+    let _ = store.get(&id)?;
+    if store.runtime.is_running(&id).await {
+        return Err(ApiError::conflict(
+            "server_running",
+            "Stop the server before editing world settings.",
+        ));
+    }
+    let clean = validate_world_name(&name)?;
+    let root = store.server_dir(&id);
+    let active = read_active_world(&root);
+    if clean == active {
+        update_server_properties_keys(
+            &root,
+            &[
+                ("level-seed", req.seed.trim().to_string()),
+                ("level-type", req.level_type.trim().to_string()),
+                (
+                    "generate-structures",
+                    if req.generate_structures {
+                        "true".to_string()
+                    } else {
+                        "false".to_string()
+                    },
+                ),
+            ],
+        )?;
+    }
+    let mut info = build_world_info(&root, &clean, &active);
+    if !req.seed.trim().is_empty() {
+        info.seed = Some(req.seed.trim().to_string());
+    }
+    if !req.level_type.trim().is_empty() {
+        info.level_type = req.level_type.trim().to_string();
+    }
+    info.generate_structures = req.generate_structures;
+    Ok(Json(info))
+}
+
+pub async fn handle_activate_world(
+    State(store): State<ServerStore>,
+    Extension(user): Extension<User>,
+    Path((id, name)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    check_server_perm(&user, &id, "worlds.manage")?;
+    let _ = store.get(&id)?;
+    if store.runtime.is_running(&id).await {
+        return Err(ApiError::conflict(
+            "server_running",
+            "Stop the server before switching the active world.",
+        ));
+    }
+    let clean = validate_world_name(&name)?;
+    let root = store.server_dir(&id);
+    if !root.join(&clean).is_dir() {
+        return Err(ApiError::not_found("world not found"));
+    }
+    update_server_properties_keys(&root, &[("level-name", clean.clone())])?;
+    let info = build_world_info(&root, &clean, &clean);
+    Ok(Json(info))
+}
+
+pub async fn handle_import_world(
+    State(store): State<ServerStore>,
+    Extension(user): Extension<User>,
+    Path(id): Path<String>,
+    mut multipart: Multipart,
+) -> Result<impl IntoResponse, ApiError> {
+    check_server_perm(&user, &id, "worlds.manage")?;
+    let _ = store.get(&id)?;
+    if store.runtime.is_running(&id).await {
+        return Err(ApiError::conflict(
+            "server_running",
+            "Stop the server before importing a world.",
+        ));
+    }
+    let mut world_name = String::new();
+    let mut tmp_zip: Option<std::path::PathBuf> = None;
+
+    while let Some(mut field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| ApiError::bad_request(format!("read world upload: {e}")))?
+    {
+        let fname = field.name().unwrap_or_default().to_string();
+        if fname == "name" {
+            if let Ok(t) = field.text().await {
+                world_name = t.trim().to_string();
+            }
+        } else if fname == "file" {
+            let p = std::env::temp_dir()
+                .join(format!("mcm_world_import_{}.zip", uuid::Uuid::new_v4()));
+            let mut out = tokio::fs::File::create(&p)
+                .await
+                .map_err(|e| ApiError::internal(format!("create temp world zip: {e}")))?;
+            use tokio::io::AsyncWriteExt;
+            while let Some(chunk) = field
+                .chunk()
+                .await
+                .map_err(|e| ApiError::bad_request(format!("read chunk: {e}")))?
+            {
+                out.write_all(&chunk)
+                    .await
+                    .map_err(|e| ApiError::internal(format!("write chunk: {e}")))?;
+            }
+            out.flush()
+                .await
+                .map_err(|e| ApiError::internal(format!("flush temp world zip: {e}")))?;
+            tmp_zip = Some(p);
+        }
+    }
+
+    let clean = validate_world_name(&world_name)?;
+    let zip_path = tmp_zip.ok_or_else(|| ApiError::bad_request("missing world zip file"))?;
+    let root = store.server_dir(&id);
+    let dest = root.join(&clean);
+    std::fs::create_dir_all(&dest).map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let zp_c = zip_path.clone();
+    let dest_c = dest.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+        let script = r#"
+import os, sys, zipfile
+arch, dest = sys.argv[1], os.path.realpath(sys.argv[2])
+with zipfile.ZipFile(arch, 'r') as zf:
+    infos = zf.infolist()
+    prefix = ''
+    for info in infos:
+        n = info.filename.replace('\\', '/').strip('/')
+        if n.endswith('/level.dat') and n.count('/') == 1:
+            prefix = n.split('/')[0] + '/'
+            break
+    for info in infos:
+        rel = info.filename.replace('\\', '/')
+        if prefix and rel.startswith(prefix):
+            rel = rel[len(prefix):]
+        rel = rel.strip('/')
+        if not rel: continue
+        if '..' in rel.split('/'):
+            raise ValueError('unsafe path in world zip')
+        target = os.path.realpath(os.path.join(dest, rel))
+        if not (target == dest or target.startswith(dest + os.sep)):
+            raise ValueError('path traversal in world zip')
+        if info.is_dir():
+            os.makedirs(target, exist_ok=True)
+        else:
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with zf.open(info, 'r') as s, open(target, 'wb') as d:
+                while True:
+                    c = s.read(65536)
+                    if not c: break
+                    d.write(c)
+"#;
+        let out = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(script)
+            .arg(&zp_c)
+            .arg(&dest_c)
+            .output()
+            .map_err(|e| ApiError::internal(format!("extract world zip: {e}")))?;
+        if !out.status.success() {
+            return Err(ApiError::bad_request(format!(
+                "invalid world archive: {}",
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+    let _ = tokio::fs::remove_file(&zip_path).await;
+    res?;
+
+    let active = read_active_world(&root);
+    let info = build_world_info(&root, &clean, &active);
+    Ok((StatusCode::CREATED, Json(info)))
+}
+
+pub async fn handle_export_world(
+    State(store): State<ServerStore>,
+    Extension(user): Extension<User>,
+    Path((id, name)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    check_server_perm(&user, &id, "worlds.export")?;
+    let _ = store.get(&id)?;
+    let clean = validate_world_name(&name)?;
+    let root = store.server_dir(&id);
+    let world_dir = root.join(&clean);
+    if !world_dir.is_dir() {
+        return Err(ApiError::not_found("world not found"));
+    }
+
+    let tmp_zip = std::env::temp_dir().join(format!("mcm_world_exp_{}.zip", uuid::Uuid::new_v4()));
+    let zp_c = tmp_zip.clone();
+    let wd_c = world_dir.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+        let script = r#"
+import os, sys, zipfile
+out, src = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as zf:
+    for root, _, files in os.walk(src):
+        for fn in files:
+            full = os.path.join(root, fn)
+            zf.write(full, os.path.relpath(full, src))
+"#;
+        let out = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(script)
+            .arg(&zp_c)
+            .arg(&wd_c)
+            .output()
+            .map_err(|e| ApiError::internal(format!("export world zip: {e}")))?;
+        if !out.status.success() {
+            return Err(ApiError::internal(format!(
+                "export world failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))??;
+
+    let bytes = tokio::fs::read(&tmp_zip)
+        .await
+        .map_err(|e| ApiError::internal(format!("read exported world: {e}")))?;
+    let _ = tokio::fs::remove_file(&tmp_zip).await;
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/zip")
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{clean}.zip\""),
+        )
+        .body(Body::from(bytes))
+        .unwrap())
 }

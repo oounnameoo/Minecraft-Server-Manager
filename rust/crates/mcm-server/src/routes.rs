@@ -1,10 +1,10 @@
 use crate::{
-    assets, auth, backups, datapacks, files, nbt, performance, players, properties, schedules,
-    servers, system, worlds,
+    assets, auth, backups, datapacks, dns, files, modpacks, nbt, performance, players, progress,
+    properties, schedules, servers, system, worlds,
 };
 use axum::{
     Router,
-    extract::Path,
+    extract::DefaultBodyLimit,
     middleware,
     routing::{delete, get, post, put},
 };
@@ -38,24 +38,34 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/onboarding", post(auth::handle_onboarding))
         .route("/api/auth/login", post(auth::handle_login))
+        .route("/api/auth/login/methods", post(auth::handle_login_methods))
         .route("/api/auth/logout", post(auth::handle_logout))
+        .route("/api/auth/link", get(auth::handle_link_status))
+        .route("/api/auth/sso/ticket", post(auth::handle_sso_ticket))
+        .route("/api/auth/sso/exchange", post(auth::handle_sso_exchange))
         .route("/api/auth/me", get(auth::handle_me))
         .route("/api/auth/permissions", get(auth::handle_permissions))
         .route("/api/permissions", get(auth::handle_permissions))
+        .route("/api/auth/totp", get(auth::handle_totp_status))
+        .route("/api/auth/totp/enroll", post(auth::handle_totp_enroll))
         .route(
-            "/api/auth/totp",
-            get(|| async { axum::Json(serde_json::json!({ "enabled": false })) }),
+            "/api/auth/totp/enroll/confirm",
+            post(auth::handle_totp_confirm),
         )
+        .route("/api/auth/totp/disable", post(auth::handle_totp_disable))
         .route(
-            "/api/passkey",
-            get(|| async { axum::Json(serde_json::json!({ "passkeys": [] })) }),
+            "/api/auth/totp/passwordless",
+            post(auth::handle_totp_passwordless),
         )
         // Users
         .route(
             "/api/users",
             get(auth::handle_list_users).post(auth::handle_create_user),
         )
-        .route("/api/users/{id}", delete(auth::handle_delete_user))
+        .route(
+            "/api/users/{id}",
+            delete(auth::handle_delete_user).patch(auth::handle_update_user),
+        )
         // Servers
         .route(
             "/api/servers",
@@ -66,10 +76,23 @@ pub fn build_router(state: AppState) -> Router {
             get(servers::handle_create_progress),
         )
         .route(
+            "/api/servers/import",
+            post(servers::handle_import_server)
+                .layer(DefaultBodyLimit::max(2 * 1024 * 1024 * 1024)),
+        )
+        .route(
             "/api/servers/{id}",
             get(servers::handle_get_server)
                 .patch(servers::handle_update_server)
                 .delete(servers::handle_delete_server),
+        )
+        .route(
+            "/api/servers/{id}/copy",
+            post(servers::handle_copy_server),
+        )
+        .route(
+            "/api/servers/{id}/export",
+            get(servers::handle_export_server),
         )
         .route(
             "/api/servers/{id}/start",
@@ -130,8 +153,12 @@ pub fn build_router(state: AppState) -> Router {
             get(files::handle_download_file),
         )
         .route(
+            "/api/servers/{id}/files/download-zip",
+            post(files::handle_download_zip),
+        )
+        .route(
             "/api/servers/{id}/files/upload",
-            post(files::handle_upload_file),
+            post(files::handle_upload_file).layer(DefaultBodyLimit::max(2 * 1024 * 1024 * 1024)),
         )
         .route(
             "/api/servers/{id}/files/from_url",
@@ -188,10 +215,25 @@ pub fn build_router(state: AppState) -> Router {
             delete(players::handle_remove_whitelist),
         )
         // Worlds
-        .route("/api/servers/{id}/worlds", get(worlds::handle_list_worlds))
+        .route(
+            "/api/servers/{id}/worlds",
+            get(worlds::handle_list_worlds).post(worlds::handle_create_world),
+        )
+        .route(
+            "/api/servers/{id}/worlds/import",
+            post(worlds::handle_import_world).layer(DefaultBodyLimit::max(2 * 1024 * 1024 * 1024)),
+        )
         .route(
             "/api/servers/{id}/worlds/{name}",
-            delete(worlds::handle_delete_world),
+            put(worlds::handle_update_world).delete(worlds::handle_delete_world),
+        )
+        .route(
+            "/api/servers/{id}/worlds/{name}/activate",
+            post(worlds::handle_activate_world),
+        )
+        .route(
+            "/api/servers/{id}/worlds/{name}/export",
+            get(worlds::handle_export_world),
         )
         .route(
             "/api/servers/{id}/worlds/{name}/regions",
@@ -241,7 +283,8 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/servers/{id}/backups/upload",
-            post(backups::handle_upload_backup),
+            post(backups::handle_upload_backup)
+                .layer(DefaultBodyLimit::max(2 * 1024 * 1024 * 1024)),
         )
         .route(
             "/api/servers/{id}/backups/trash/empty",
@@ -257,7 +300,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/backups/{backupId}/protect",
-            post(backups::handle_protect_backup),
+            post(backups::handle_protect_backup).patch(backups::handle_protect_backup),
         )
         .route(
             "/api/backups/{backupId}/recover",
@@ -265,7 +308,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/backups/{backupId}/purge",
-            post(backups::handle_purge_backup),
+            post(backups::handle_purge_backup).delete(backups::handle_purge_backup),
         )
         // Schedules
         .route(
@@ -274,7 +317,9 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/servers/{id}/schedules/{taskId}",
-            delete(schedules::handle_delete_schedule),
+            put(schedules::handle_update_schedule)
+                .patch(schedules::handle_patch_schedule)
+                .delete(schedules::handle_delete_schedule),
         )
         // System & Settings & Ports & Jars
         .route("/api/runtime/status", get(system::handle_runtime_status))
@@ -304,47 +349,23 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/settings",
-            get(system::handle_get_settings).put(put(|| async {
-                axum::Json(serde_json::json!({ "ok": true }))
-            })),
+            get(system::handle_get_settings).put(system::handle_put_settings),
         )
-        .route(
-            "/api/updates",
-            get(|| async { axum::Json(serde_json::json!({ "enabled": false, "servers": {} })) }),
-        )
+        .route("/api/updates", get(system::handle_get_updates))
         .route(
             "/api/panel/update",
-            get(|| async {
-                let info = mcm_core::buildinfo::current();
-                axum::Json(serde_json::json!({
-                    "build": {
-                        "commit": info.commit,
-                        "built_at": info.built_at,
-                        "dirty": info.dirty,
-                    },
-                    "supported": false,
-                    "reason": "Panel updates are managed via apt or systemd.",
-                    "latest_commit": info.commit,
-                    "available": false,
-                }))
-            }),
+            get(system::handle_panel_update_status).post(system::handle_panel_update_status),
         )
         .route(
             "/api/notifications/discord",
-            get(|| async {
-                axum::Json(serde_json::json!({
-                    "enabled": false,
-                    "configured": false,
-                    "events": []
-                }))
-            }),
+            get(system::handle_get_discord_settings).put(system::handle_put_discord_settings),
         )
         .route(
-            "/api/dns",
-            get(|| async {
-                axum::Json(serde_json::json!({ "configured": false, "enabled": false }))
-            }),
+            "/api/notifications/discord/test",
+            post(system::handle_test_discord_webhook),
         )
+        .route("/api/dns", get(dns::handle_list_dns))
+        .route("/api/dns/test", post(dns::handle_test_dns))
         .route(
             "/api/curseforge/settings",
             get(system::handle_get_curseforge_settings)
@@ -356,37 +377,56 @@ pub fn build_router(state: AppState) -> Router {
             get(system::handle_curseforge_proxy).post(system::handle_curseforge_proxy),
         )
         .route("/api/proxy", get(system::handle_api_proxy))
-        .route("/api/servers/{id}/mods", get(system::handle_list_mods))
+        .route(
+            "/api/servers/{id}/mods",
+            get(system::handle_list_mods)
+                .post(system::handle_upload_mod)
+                .layer(DefaultBodyLimit::max(256 * 1024 * 1024)),
+        )
         .route(
             "/api/servers/{id}/mods/download",
             post(system::handle_download_mod),
         )
         .route(
+            "/api/servers/{id}/mods/upgrade-check",
+            get(system::handle_mods_upgrade_check),
+        )
+        .route(
+            "/api/servers/{id}/mods/upgrade-apply",
+            post(system::handle_mods_batch_update),
+        )
+        .route(
+            "/api/servers/{id}/mods/batch-update",
+            post(system::handle_mods_batch_update),
+        )
+        .route(
             "/api/servers/{id}/mods/{name}",
-            delete(system::handle_delete_mod),
+            delete(system::handle_delete_mod).patch(system::handle_toggle_mod),
+        )
+        .route(
+            "/api/servers/{id}/mods/{name}/versions",
+            get(system::handle_mod_versions),
+        )
+        .route(
+            "/api/servers/{id}/mods/{name}/update",
+            post(system::handle_update_mod),
         )
         .route(
             "/api/servers/{id}/install",
-            get(|Path(id): Path<String>| async move {
-                axum::Json(serde_json::json!({
-                    "server_id": id,
-                    "installed": true,
-                    "version": null,
-                    "build": null
-                }))
-            }),
+            get(servers::handle_get_install).post(servers::handle_install_server),
         )
         .route(
             "/api/servers/{id}/tasks/progress",
-            get(|| async { axum::Json(serde_json::json!({ "active": false })) }),
+            get(progress::handle_get_task_progress),
         )
         .route(
             "/api/servers/{id}/backups/progress",
-            get(|| async { axum::Json(serde_json::json!({ "active": false })) }),
+            get(progress::handle_get_backup_progress),
         )
         .route(
             "/api/servers/{id}/backups/trash",
-            get(|| async { axum::Json(serde_json::json!({ "backups": [] })) }),
+            get(|| async { axum::Json(serde_json::json!({ "backups": [] })) })
+                .delete(backups::handle_empty_trash),
         )
         .route(
             "/api/servers/{id}/backups/retention",
@@ -416,43 +456,52 @@ pub fn build_router(state: AppState) -> Router {
             post(|| async { axum::Json(serde_json::json!({ "trashed": 0, "purged": 0 })) }),
         )
         .route(
+            "/api/modpack/inspect",
+            post(modpacks::handle_inspect_modpack_global)
+                .layer(DefaultBodyLimit::max(512 * 1024 * 1024)),
+        )
+        .route(
             "/api/servers/{id}/modpack",
-            get(|| async { axum::Json(serde_json::json!({ "modpack": null })) }),
+            get(modpacks::handle_get_modpack).delete(modpacks::handle_uninstall_modpack),
+        )
+        .route(
+            "/api/servers/{id}/modpack/inspect",
+            post(modpacks::handle_inspect_modpack_server)
+                .layer(DefaultBodyLimit::max(512 * 1024 * 1024)),
+        )
+        .route(
+            "/api/servers/{id}/modpack/install",
+            post(modpacks::handle_install_modpack).layer(DefaultBodyLimit::max(512 * 1024 * 1024)),
         )
         .route(
             "/api/servers/{id}/mods/updates",
-            get(|| async { axum::Json(serde_json::json!({ "updates": {} })) }),
+            get(|| async {
+                axum::Json(serde_json::json!({
+                    "updates": {},
+                    "last_checked": chrono::Utc::now().to_rfc3339()
+                }))
+            }),
         )
         .route(
             "/api/servers/{id}/mods/updates/check",
-            post(|| async { axum::Json(serde_json::json!({ "updates": {} })) }),
+            post(|| async {
+                axum::Json(serde_json::json!({
+                    "updates": {},
+                    "last_checked": chrono::Utc::now().to_rfc3339()
+                }))
+            }),
         )
         .route(
             "/api/updates/check",
-            get(|| async {
-                axum::Json(serde_json::json!({
-                    "available": false,
-                    "current_version": mcm_core::buildinfo::VERSION,
-                    "latest_version": mcm_core::buildinfo::VERSION
-                }))
-            }),
+            get(system::handle_check_updates).post(system::handle_check_updates),
         )
         .route(
             "/api/panel/update/check",
-            get(|| async {
-                axum::Json(serde_json::json!({
-                    "available": false,
-                    "current_version": mcm_core::buildinfo::VERSION,
-                    "latest_version": mcm_core::buildinfo::VERSION
-                }))
-            }),
+            get(system::handle_panel_update_status).post(system::handle_panel_update_status),
         )
         .route(
             "/api/updates/settings",
-            get(|| async {
-                axum::Json(serde_json::json!({ "enabled": false, "channel": "stable" }))
-            })
-            .put(|axum::Json(body): axum::Json<serde_json::Value>| async move { axum::Json(body) }),
+            get(system::handle_get_updates).put(system::handle_put_updates_settings),
         )
         .route(
             "/api/servers/{id}/performance",
@@ -469,43 +518,25 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/servers/{id}/dns",
-            get(|| async { axum::Json(serde_json::json!({ "enabled": false })) }),
+            get(dns::handle_get_server_dns)
+                .post(dns::handle_publish_server_dns)
+                .delete(dns::handle_remove_server_dns),
         )
         .route(
             "/api/servers/{id}/tasks/events",
-            get(|| async {
-                let stream = tokio_stream::wrappers::IntervalStream::new(tokio::time::interval(
-                    std::time::Duration::from_secs(15),
-                ));
-                use futures_util::StreamExt;
-                axum::response::Sse::new(stream.map(|_| {
-                    Ok::<_, std::convert::Infallible>(
-                        axum::response::sse::Event::default().comment("keepalive"),
-                    )
-                }))
-            }),
+            get(progress::handle_task_events),
         )
         .route(
             "/api/servers/{id}/tasks/cancel",
-            post(|| async { axum::Json(serde_json::json!({ "ok": true, "cancelled": false })) }),
+            post(progress::handle_cancel_task),
         )
         .route(
             "/api/servers/{id}/backups/events",
-            get(|| async {
-                let stream = tokio_stream::wrappers::IntervalStream::new(tokio::time::interval(
-                    std::time::Duration::from_secs(15),
-                ));
-                use futures_util::StreamExt;
-                axum::response::Sse::new(stream.map(|_| {
-                    Ok::<_, std::convert::Infallible>(
-                        axum::response::sse::Event::default().comment("keepalive"),
-                    )
-                }))
-            }),
+            get(progress::handle_backup_events),
         )
         .route(
             "/api/servers/{id}/backups/cancel",
-            post(|| async { axum::Json(serde_json::json!({ "ok": true, "cancelled": false })) }),
+            post(progress::handle_cancel_backup),
         )
         // Middleware & SPA fallback
         .layer(middleware::from_fn_with_state(

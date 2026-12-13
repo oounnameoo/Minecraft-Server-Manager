@@ -1,8 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-  <title>MCM - Minecraft Container Manager</title>
-  <rect width="32" height="32" rx="7" fill="#236d61" />
-  <g transform="translate(4 4)" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" />
-    <path d="m3.3 7 8.7 5 8.7-5M12 22V12" />
-  </g>
+  <title>MCM - Minecraft Server Manager</title>
+  <rect width="32" height="32" rx="8" fill="#1f6e4a" />
+  <polygon points="16,6.5 24.5,11.4 16,16.3 7.5,11.4" fill="#d9f7e6" />
+  <polygon points="7.5,11.4 16,16.3 16,25.5 7.5,20.6" fill="#7fd8a9" />
+  <polygon points="24.5,11.4 16,16.3 16,25.5 24.5,20.6" fill="#41a874" />
 </svg>

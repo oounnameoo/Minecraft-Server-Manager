@@ -95,6 +95,8 @@ export function VersionUpdateHelper({
   const [serverUpgradeSuccess, setServerUpgradeSuccess] = useState<string | null>(null);
   const [upgradingAll, setUpgradingAll] = useState(false);
   const [oneClickStage, setOneClickStage] = useState('');
+  const [oneClickDetail, setOneClickDetail] = useState('');
+  const [oneClickProgress, setOneClickProgress] = useState<number | null>(null);
 
   // Load available server jar versions on mount
   useEffect(() => {
@@ -297,33 +299,67 @@ export function VersionUpdateHelper({
     if (!confirmed) return;
 
     setUpgradingAll(true);
+    setOneClickProgress(0);
+    setOneClickDetail('');
     setError(null);
     setBackupSuccess(null);
     setServerUpgradeSuccess(null);
 
+    const hasModUpdates = report.update_count > 0;
+    let phase: 'backup' | 'mods' | 'jar' = 'backup';
+
+    const unsubBackup = api.subscribeBackupEvents(server.id, (bp) => {
+      if (phase !== 'backup') return;
+      const pct = Math.round((bp.percent / 100) * 35);
+      setOneClickProgress(pct);
+      if (bp.message) setOneClickDetail(bp.message);
+    });
+    const unsubTask = api.subscribeTaskEvents(server.id, (task) => {
+      if (phase === 'mods' && task.operation === 'mod_upgrade_batch') {
+        const pct = 35 + Math.round((task.percent / 100) * 30);
+        setOneClickProgress(pct);
+        if (task.message) setOneClickDetail(task.message);
+      } else if (phase === 'jar' && task.operation === 'server_install') {
+        const base = hasModUpdates ? 65 : 35;
+        const span = 100 - base;
+        setOneClickProgress(Math.min(99, base + Math.round((task.percent / 100) * span)));
+        if (task.message || task.stage_title) {
+          setOneClickDetail(task.message || task.stage_title || '');
+        }
+      }
+    });
+
     try {
       // Step 1: Pre-upgrade backup
+      phase = 'backup';
       setOneClickStage(`1/3: Creating pre-upgrade server backup...`);
       const backupName = `Pre-Upgrade-${v}-${new Date().toISOString().slice(0, 10)}`;
       await api.createBackup(server.id, backupName);
       setBackupSuccess(`Pre-upgrade backup "${backupName}" created.`);
+      setOneClickProgress(35);
 
       // Step 2: Apply compatible mods if any updates exist
-      if (report.update_count > 0) {
+      if (hasModUpdates) {
+        phase = 'mods';
         setOneClickStage(
           `2/3: Applying ${report.update_count} compatible mod updates for MC ${v}...`,
         );
+        setOneClickDetail('');
         const res = await api.applyVersionUpgradeMods(server.id, v);
         if (res.failed > 0) {
           throw new Error(`Updated ${res.updated} mods, but ${res.failed} failed. Server software was left at its current version. Restore the pre-upgrade backup to undo applied mod changes, then scan again.`);
         }
+        setOneClickProgress(65);
       }
 
       // Step 3: Upgrade server jar to target version
+      phase = 'jar';
       setOneClickStage(`3/3: Upgrading ${server.server_type} server software to MC ${v}...`);
+      setOneClickDetail('');
       const builds = await api.jarBuilds(server.server_type, v);
       const latestBuild = sortServerBuilds(builds)[0]?.build ?? '';
       await api.installServer(server.id, { version: v, build: latestBuild });
+      setOneClickProgress(100);
 
       setServerUpgradeSuccess(
         `Server and mods successfully upgraded to ${server.server_type} ${v}${
@@ -340,8 +376,12 @@ export function VersionUpdateHelper({
     } catch (err) {
       setError(err instanceof ApiError ? err.detail : err instanceof Error ? err.message : 'Upgrade failed.');
     } finally {
+      unsubBackup();
+      unsubTask();
       setUpgradingAll(false);
       setOneClickStage('');
+      setOneClickDetail('');
+      setOneClickProgress(null);
     }
   }
 
@@ -429,7 +469,7 @@ export function VersionUpdateHelper({
 
     const lines = [
       `# Minecraft ${v} Upgrade Report — ${server.name}`,
-      `*Generated on ${dateStr} via Minecraft Container Manager*`,
+      `*Generated on ${dateStr} via Minecraft Server Manager*`,
       '',
       `**Overall Readiness**: ${report.compatible_count}/${report.total_mods} mods ready (${Math.round(
         (report.compatible_count / (report.total_mods || 1)) * 100,
@@ -658,7 +698,7 @@ export function VersionUpdateHelper({
 
         {/* In-progress 1-click full upgrade banner */}
         {upgradingAll && (
-          <div className="rounded-xl border border-primary/30 bg-primary/5 p-4 space-y-2 animate-fadeIn">
+          <div className="rounded-xl border border-primary/25 bg-accent/60 p-4 space-y-2">
             <ProgressBar
               label={
                 <span className="flex items-center gap-2 font-semibold text-foreground text-sm">
@@ -666,8 +706,9 @@ export function VersionUpdateHelper({
                   <span>{oneClickStage || 'Upgrading server & compatible mods...'}</span>
                 </span>
               }
-              subtext={`Upgrade server & mods to Minecraft ${effectiveTargetVersion}`}
-              value={undefined}
+              subtext={oneClickDetail || `Upgrade server & mods to Minecraft ${effectiveTargetVersion}`}
+              value={oneClickProgress}
+              showPercent={oneClickProgress !== null}
               size="md"
             />
           </div>

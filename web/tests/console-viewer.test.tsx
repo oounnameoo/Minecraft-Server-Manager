@@ -106,4 +106,36 @@ describe('ConsoleViewer', () => {
     expect(allMatches[0].textContent).toContain('Warning: overloaded');
     expect(allMatches[1].textContent).toContain('Warning: overloaded');
   });
+
+  it('filters log lines by level and displays live/offline connection status', () => {
+    let receiveLine: ((line: ConsoleLine) => void) | undefined;
+    vi.spyOn(api, 'openConsoleStream').mockImplementation((_serverId, onLine) => {
+      receiveLine = onLine;
+      return vi.fn();
+    });
+
+    const { container, getByRole, rerender } = render(<ConsoleViewer serverId="server-1" running />);
+    expect(container.textContent).toContain('Live');
+
+    act(() => {
+      receiveLine?.({ timestamp: '12:00:01', message: '[12:00:01] [Server thread/INFO]: Done!' });
+      receiveLine?.({ timestamp: '12:00:02', message: '[12:00:02] [Server thread/WARN]: Can\'t keep up!' });
+      receiveLine?.({ timestamp: '12:00:03', message: '[12:00:03] [Server thread/ERROR]: Crash detail' });
+    });
+
+    expect(container.querySelectorAll('.whitespace-pre-wrap')).toHaveLength(3);
+    fireEvent.click(getByRole('button', { name: /Warn/i }));
+    expect(container.querySelectorAll('.whitespace-pre-wrap')).toHaveLength(1);
+    expect(container.textContent).toContain("Can't keep up!");
+
+    fireEvent.click(getByRole('button', { name: /Error/i }));
+    expect(container.querySelectorAll('.whitespace-pre-wrap')).toHaveLength(1);
+    expect(container.textContent).toContain('Crash detail');
+
+    fireEvent.click(getByRole('button', { name: /^All$/i }));
+    expect(container.querySelectorAll('.whitespace-pre-wrap')).toHaveLength(3);
+
+    rerender(<ConsoleViewer serverId="server-1" running={false} />);
+    expect(container.textContent).toContain('Offline');
+  });
 });

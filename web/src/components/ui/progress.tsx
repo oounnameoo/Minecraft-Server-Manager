@@ -72,18 +72,11 @@ export function ProgressBar({
       >
         {isIndeterminate ? (
           <div
-            className={`h-full w-full origin-left rounded-full ${variantBarClasses} animate-pulse`}
-            style={{
-              backgroundImage:
-                'linear-gradient(90deg, transparent 0%, rgba(255,255,255,0.2) 50%, transparent 100%)',
-              backgroundSize: '200% 100%',
-            }}
+            className={`h-full rounded-full ${variantBarClasses} ${animated ? 'progress-indeterminate' : 'w-1/3'}`}
           />
         ) : (
           <div
-            className={`h-full rounded-full transition-all duration-300 ease-out ${variantBarClasses} ${
-              animated ? 'shadow-xs' : ''
-            }`}
+            className={`h-full rounded-full ${animated ? 'transition-[width] duration-200 ease-out' : ''} ${variantBarClasses}`}
             style={{ width: `${percentage}%` }}
           />
         )}

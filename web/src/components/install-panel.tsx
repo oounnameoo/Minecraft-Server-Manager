@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { Loader2, Sparkles } from 'lucide-react';
 import { api, ApiError } from '../api/client';
-import type { InstallInfo, ServerType, VersionInfo, VersionMeta } from '../api/types';
+import type { InstallInfo, ServerType, TaskProgress, VersionInfo, VersionMeta } from '../api/types';
 import { sortServerBuilds, sortServerVersions } from '../lib/server-releases';
 import { Button } from './ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/card';
@@ -28,6 +28,7 @@ export function InstallPanel({
   const [loadingBuilds, setLoadingBuilds] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [installProgress, setInstallProgress] = useState<TaskProgress | null>(null);
   const { confirm, dialog } = useModal();
 
   const load = useCallback(async () => {
@@ -37,9 +38,12 @@ export function InstallPanel({
       const [i, v] = await Promise.all([api.installInfo(serverId), api.jarVersions(serverType)]);
       setInfo(i);
       const sorted = sortServerVersions(v);
-      setVersions(sorted);
       const curVer = i.version ?? (i as any)?.server?.version ?? sorted[0]?.name ?? '';
       const curBuild = i.build ?? (i as any)?.server?.build ?? '';
+      const mergedVersions = curVer && !sorted.some((x) => x.name === curVer)
+        ? [{ name: curVer }, ...sorted]
+        : sorted;
+      setVersions(mergedVersions);
       setVersion(curVer);
       setBuild(curBuild);
     } catch (err) {
@@ -62,12 +66,18 @@ export function InstallPanel({
       .then((b) => {
         if (cancelled) return;
         const sorted = sortServerBuilds(b);
-        setBuilds(sorted);
         const curVersion = info?.version ?? (info as any)?.server?.version;
         const curBuild = info?.build ?? (info as any)?.server?.build;
-        setBuild(curVersion === version && sorted.some((x) => x.build === curBuild)
-          ? curBuild
-          : sorted[0]?.build ?? '');
+        const mergedBuilds =
+          curVersion === version && curBuild && !sorted.some((x) => x.build === curBuild)
+            ? [{ version, build: curBuild, display: String(curBuild) }, ...sorted]
+            : sorted;
+        setBuilds(mergedBuilds);
+        setBuild(
+          curVersion === version && curBuild && mergedBuilds.some((x) => x.build === curBuild)
+            ? curBuild
+            : mergedBuilds[0]?.build ?? '',
+        );
       })
       .catch((err) => !cancelled && setError(err instanceof ApiError ? err.detail : 'Failed to load builds'))
       .finally(() => !cancelled && setLoadingBuilds(false));
@@ -96,13 +106,38 @@ export function InstallPanel({
 
     setBusy(true);
     setError(null);
+    setInstallProgress({
+      server_id: serverId,
+      operation: 'server_install',
+      stage: 'preparing',
+      stage_title: isInstalled ? `Upgrading ${serverType} to ${version}...` : `Installing ${serverType} ${version}...`,
+      percent: 0,
+      message: 'Starting server software installation...',
+    });
+
+    const unsub = api.subscribeTaskEvents(serverId, (task) => {
+      if (task.operation === 'server_install') {
+        setInstallProgress(task);
+      }
+    });
+    const pollTimer = window.setInterval(() => {
+      void api.getTaskProgress(serverId).then((res) => {
+        if (res.active && res.progress?.operation === 'server_install') {
+          setInstallProgress(res.progress);
+        }
+      }).catch(() => {});
+    }, 1000);
+
     try {
       setInfo(await api.installServer(serverId, { version, build }));
       onInstalled();
     } catch (err) {
       setError(err instanceof ApiError ? err.detail : 'Failed to install');
     } finally {
+      unsub();
+      window.clearInterval(pollTimer);
       setBusy(false);
+      setInstallProgress(null);
     }
   }
 
@@ -186,16 +221,37 @@ export function InstallPanel({
               </div>
               {error && <p className="text-sm text-destructive">{error}</p>}
               {busy && (
-                <div className="rounded-xl border border-primary/20 bg-primary/5 p-3.5 animate-fadeIn">
+                <div className="space-y-2 rounded-xl border border-primary/25 bg-accent/60 p-3.5">
+                  {installProgress?.stage_index && installProgress?.stage_total ? (
+                    <div className="flex items-center justify-between text-xs text-muted-foreground">
+                      <span className="font-semibold text-primary">
+                        Stage {installProgress.stage_index} of {installProgress.stage_total}
+                      </span>
+                      {installProgress.bytes_total && installProgress.bytes_total > 0 ? (
+                        <span className="tabular-nums">
+                          {((installProgress.bytes_done ?? 0) / (1024 * 1024)).toFixed(1)} MB / {(installProgress.bytes_total / (1024 * 1024)).toFixed(1)} MB
+                        </span>
+                      ) : null}
+                    </div>
+                  ) : null}
                   <ProgressBar
+                    value={installProgress ? installProgress.percent : null}
                     label={
                       <span className="flex items-center gap-2 font-medium">
                         <Loader2 className="h-4 w-4 animate-spin text-primary shrink-0" />
-                        <span>{isInstalled ? 'Upgrading server jar...' : 'Downloading jar & setting up server...'}</span>
+                        <span>
+                          {installProgress?.stage_title ||
+                            (isInstalled ? 'Upgrading server jar...' : 'Downloading jar & setting up server...')}
+                        </span>
                       </span>
                     }
-                    subtext="Fetching binaries and configuring container"
-                    showPercent={false}
+                    subtext={
+                      installProgress?.message ||
+                      (installProgress?.bytes_total && installProgress.bytes_total > 0
+                        ? `${((installProgress.bytes_done ?? 0) / (1024 * 1024)).toFixed(1)} MB / ${(installProgress.bytes_total / (1024 * 1024)).toFixed(1)} MB`
+                        : 'Fetching binaries and configuring server')
+                    }
+                    showPercent={installProgress != null}
                     size="md"
                   />
                 </div>

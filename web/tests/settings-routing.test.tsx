@@ -26,7 +26,6 @@ describe('App and user settings', () => {
     document.cookie = 'mcm_theme=light; path=/';
     document.documentElement.classList.remove('dark');
     vi.spyOn(api, 'totpStatus').mockResolvedValue({ totp_enabled: false });
-    vi.spyOn(api, 'passkeyList').mockResolvedValue([]);
     vi.spyOn(api, 'getPanelUpdate');
     vi.spyOn(api, 'getSettings');
     vi.spyOn(api, 'getDiscordSettings');
@@ -51,7 +50,8 @@ describe('App and user settings', () => {
     await user.click(within(screen.getByRole('complementary')).getByRole('link', { name: 'User settings' }));
     expect(await screen.findByRole('heading', { name: 'User Settings' })).toBeVisible();
     expect(screen.getByLabelText('Email')).toHaveValue('admin@mcm.panel');
-    expect(await screen.findByText('No passkeys registered.')).toBeVisible();
+    expect(await screen.findByText('Two-factor authentication is currently off.')).toBeVisible();
+    expect(screen.queryByText('Passkeys')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Set up 2FA' })).toBeEnabled();
     expect(screen.queryByRole('tab', { name: 'Updates' })).not.toBeInTheDocument();
     expect(router.state.location.pathname).toBe('/user-settings');

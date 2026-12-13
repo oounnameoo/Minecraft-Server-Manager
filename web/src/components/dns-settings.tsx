@@ -501,7 +501,7 @@ export function DNSSettingsCard() {
               </span>
             </div>
             <CardDescription>
-              Currently registered SRV records managed by Minecraft Container Manager.
+              Currently registered SRV records managed by Minecraft Server Manager.
             </CardDescription>
           </CardHeader>
           <CardContent>

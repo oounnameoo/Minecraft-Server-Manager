@@ -161,8 +161,8 @@ export function PanelUpdateSettings() {
       {error && !reconnecting && <div role="alert" className="flex flex-wrap items-center justify-between gap-3 text-sm text-destructive"><p className="min-w-0 break-words">{error}</p><Button variant="outline" size="sm" disabled={busy} onClick={() => void api.getPanelUpdate().then((next) => { setStatus(next); setError(null); }).catch((err: unknown) => setError(message(err)))}>Retry</Button></div>}
       {status && <>
         <dl className="space-y-3 text-sm">
-          <div className="space-y-1"><dt className="text-muted-foreground">Build commit</dt><dd className="break-all font-mono select-all">{status.build.commit === 'unknown' ? 'Unavailable for this build' : status.build.commit}</dd></div>
-          <div className="space-y-1"><dt className="text-muted-foreground">Browser build commit</dt><dd className="break-all font-mono select-all">{browserBuildCommit === 'unknown' ? 'Unavailable for this build' : browserBuildCommit}</dd></div>
+          <div className="space-y-1"><dt className="text-muted-foreground">Build commit</dt>{status.build.commit === 'unknown' ? <dd className="text-muted-foreground">Unavailable for this build</dd> : <dd className="break-all font-mono select-all">{status.build.commit}</dd>}</div>
+          <div className="space-y-1"><dt className="text-muted-foreground">Browser build commit</dt>{browserBuildCommit === 'unknown' ? <dd className="text-muted-foreground">Unavailable for this build</dd> : <dd className="break-all font-mono select-all">{browserBuildCommit}</dd>}</div>
           {status.build.built_at && <div className="flex flex-wrap justify-between gap-2"><dt className="text-muted-foreground">Built</dt><dd>{new Date(status.build.built_at).toLocaleString()}</dd></div>}
           {status.build.dirty && <div className="text-muted-foreground"><dt className="sr-only">Source changes</dt><dd>This build includes local source changes.</dd></div>}
           {status.latest_commit && <div className="space-y-1 border-t pt-3"><dt className="text-muted-foreground">Latest tracked commit</dt><dd className="break-all font-mono select-all">{status.latest_commit}</dd></div>}

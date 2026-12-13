@@ -1,8 +1,9 @@
 import { usePermissions } from '../lib/auth';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   ArrowUp,
+  ArrowUpDown,
   ClipboardPaste,
   Copy,
   Download,
@@ -20,6 +21,7 @@ import {
   Pencil,
   RefreshCw,
   Save,
+  Search,
   Trash2,
   TextCursorInput,
   Upload,
@@ -100,18 +102,36 @@ export function FileManager({ server, onNBTDirtyChange }: { server: Server; onNB
     subtext?: string;
     percent?: number;
     showPercent?: boolean;
+    cancellable?: boolean;
   } | null>(null);
+  const [downloadingTarget, setDownloadingTarget] = useState<string | null>(null);
+  const [cancellingTask, setCancellingTask] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [showUrlInput, setShowUrlInput] = useState(false);
   const [url, setUrl] = useState('');
   const [urlName, setUrlName] = useState('');
+  const [fileFilter, setFileFilter] = useState('');
+  const [sortBy, setSortBy] = useState<'default' | 'name' | 'size' | 'modified'>('default');
   const [selectedNames, setSelectedNames] = useState<Set<string>>(new Set());
   const selectionAnchor = useRef<string | null>(null);
+  const gutterRef = useRef<HTMLDivElement>(null);
   const [clipboard, setClipboard] = useState<{
     op: 'copy' | 'move';
     sources: string[];
     sourceDir: string;
   } | null>(null);
+
+  const visibleEntries = useMemo(() => {
+    const query = fileFilter.trim().toLowerCase();
+    const filtered = query ? entries.filter((item) => item.name.toLowerCase().includes(query)) : entries;
+    if (sortBy === 'default') return filtered;
+    return [...filtered].sort((a, b) => {
+      if (a.is_directory !== b.is_directory) return a.is_directory ? -1 : 1;
+      if (sortBy === 'size') return b.size_bytes - a.size_bytes || a.name.localeCompare(b.name);
+      if (sortBy === 'modified') return (b.modified_at || '').localeCompare(a.modified_at || '') || a.name.localeCompare(b.name);
+      return a.name.localeCompare(b.name);
+    });
+  }, [entries, fileFilter, sortBy]);
 
   // Editor state.
   const [editorPath, setEditorPath] = useState<string | null>(null);
@@ -125,39 +145,54 @@ export function FileManager({ server, onNBTDirtyChange }: { server: Server; onNB
   const { confirm, prompt, dialog } = useModal();
 
   useEffect(() => {
-    const unsub = api.subscribeTaskEvents(server.id, (p) => {
-      if (p.operation === 'archive') {
-        if (p.stage === 'completed') {
-          setActiveTask({
-            title: p.stage_title || 'Compression Complete',
-            subtext: p.message,
-            percent: 100,
-            showPercent: true,
-          });
-          setTimeout(() => {
-            setActiveTask((curr) => (curr?.percent === 100 ? null : curr));
-          }, 800);
-        } else if (p.stage === 'failed') {
-          setActiveTask({
-            title: 'Compression Failed',
-            subtext: p.error || p.message,
-            percent: 100,
-            showPercent: false,
-          });
-        } else {
-          let sub = p.message || '';
-          if (p.bytes_total && p.bytes_total > 0) {
-            sub = `${formatSize(p.bytes_done || 0)} / ${formatSize(p.bytes_total)} • ${p.message || ''}`;
-          }
-          setActiveTask({
-            title: p.stage_title || 'Compressing Files',
-            subtext: sub,
-            percent: p.percent,
-            showPercent: true,
-          });
+    const fileOps = new Set(['archive', 'unzip', 'download_url', 'download_zip', 'file_copy']);
+    const defaultTitles: Record<string, { working: string; done: string; failed: string }> = {
+      archive: { working: 'Compressing Files', done: 'Compression Complete', failed: 'Compression Failed' },
+      unzip: { working: 'Extracting Archive', done: 'Extraction Complete', failed: 'Extraction Failed' },
+      download_url: { working: 'Downloading File', done: 'Download Complete', failed: 'Download Failed' },
+      download_zip: { working: 'Preparing Zip Download', done: 'Download Ready', failed: 'Download Failed' },
+      file_copy: { working: 'Copying Files', done: 'Copy Complete', failed: 'Copy Failed' },
+    };
+
+    const applyTask = (p: import('../api/types').TaskProgress) => {
+      if (!fileOps.has(p.operation)) return;
+      const labels = defaultTitles[p.operation] ?? defaultTitles.archive;
+      if (p.stage === 'completed') {
+        setActiveTask({
+          title: p.stage_title || labels.done,
+          subtext: p.message,
+          percent: 100,
+          showPercent: true,
+        });
+        setTimeout(() => {
+          setActiveTask((curr) => (curr?.percent === 100 ? null : curr));
+        }, 800);
+      } else if (p.stage === 'failed') {
+        setActiveTask({
+          title: p.stage_title || labels.failed,
+          subtext: p.error || p.message,
+          percent: 100,
+          showPercent: false,
+        });
+      } else {
+        let sub = p.message || '';
+        if (p.bytes_total && p.bytes_total > 0) {
+          sub = `${formatSize(p.bytes_done || 0)} / ${formatSize(p.bytes_total)}${p.message ? ` • ${p.message}` : ''}`;
+        } else if (p.bytes_done && p.bytes_done > 0) {
+          sub = `${formatSize(p.bytes_done)}${p.message ? ` • ${p.message}` : ''}`;
         }
+        const hasDeterminate = (p.percent != null && p.percent > 0) || (p.bytes_total != null && p.bytes_total > 0) || p.operation === 'archive';
+        setActiveTask({
+          title: p.stage_title || labels.working,
+          subtext: sub,
+          percent: hasDeterminate ? p.percent : undefined,
+          showPercent: hasDeterminate,
+          cancellable: true,
+        });
       }
-    });
+    };
+
+    const unsub = api.subscribeTaskEvents(server.id, applyTask);
     return unsub;
   }, [server.id]);
 
@@ -175,6 +210,7 @@ export function FileManager({ server, onNBTDirtyChange }: { server: Server; onNB
 
   useEffect(() => {
     setSelectedNames(new Set());
+    setFileFilter('');
     selectionAnchor.current = null;
     void load();
   }, [load]);
@@ -321,27 +357,167 @@ export function FileManager({ server, onNBTDirtyChange }: { server: Server; onNB
     }
   }
 
-  async function handleDownload(entry: FileEntry) {
+  function triggerBlobDownload(blob: Blob, filename: string) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.rel = 'noopener';
+    a.style.display = 'none';
+    document.body.appendChild(a);
     try {
-      const blob = await api.downloadFile(server.id, joinPath(cwd, entry.name));
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = entry.name;
-      document.body.appendChild(a);
       a.click();
+    } finally {
       a.remove();
-      URL.revokeObjectURL(a.href);
+      // Give browsers time to initiate reading the blob before revoking the object URL.
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    }
+  }
+
+  async function handleDownload(entry: FileEntry) {
+    if (busy) return;
+    const relPath = joinPath(cwd, entry.name);
+    setBusy(true);
+    setDownloadingTarget(entry.name);
+    setError(null);
+    setActiveTask({
+      title: 'Preparing download...',
+      subtext: entry.size_bytes > 0 ? `${entry.name} (${formatSize(entry.size_bytes)})` : entry.name,
+    });
+    try {
+      // Stream very large files directly via the browser's native downloader to avoid tab RAM limits.
+      if (entry.size_bytes > 512 * 1024 * 1024) {
+        const a = document.createElement('a');
+        a.href = `/api/servers/${encodeURIComponent(server.id)}/files/download?path=${encodeURIComponent(relPath)}`;
+        a.download = entry.name;
+        a.rel = 'noopener';
+        a.style.display = 'none';
+        document.body.appendChild(a);
+        try {
+          a.click();
+        } finally {
+          a.remove();
+        }
+      } else {
+        const blob = await api.downloadFile(server.id, relPath, (loaded, total) => {
+          const expectedTotal = total > 0 ? total : entry.size_bytes;
+          const pct = expectedTotal > 0 ? Math.min(100, Math.round((loaded / expectedTotal) * 100)) : undefined;
+          setActiveTask({
+            title: `Downloading ${entry.name}...`,
+            subtext: expectedTotal > 0
+              ? `${formatSize(loaded)} / ${formatSize(expectedTotal)}`
+              : loaded > 0
+                ? formatSize(loaded)
+                : entry.name,
+            percent: pct,
+            showPercent: pct !== undefined,
+          });
+        });
+        triggerBlobDownload(blob, entry.name);
+      }
+      setActiveTask({
+        title: 'Download started',
+        subtext: entry.name,
+        percent: 100,
+        showPercent: true,
+      });
+      setTimeout(() => {
+        setActiveTask((curr) => (curr?.title === 'Download started' ? null : curr));
+      }, 1500);
     } catch (err) {
       setError(err instanceof ApiError ? err.detail : 'Download failed');
+      setActiveTask(null);
+    } finally {
+      setDownloadingTarget(null);
+      setBusy(false);
     }
+  }
+
+  async function handleDownloadZip(
+    paths: string[],
+    label: string,
+    fallbackName: string,
+    targetKey = '__toolbar_zip__',
+  ) {
+    if (busy || paths.length === 0) return;
+    setBusy(true);
+    setDownloadingTarget(targetKey);
+    setError(null);
+    setActiveTask({
+      title: 'Preparing zip download...',
+      subtext: label,
+      cancellable: true,
+    });
+    const pollTimer = window.setInterval(() => {
+      if (typeof api.getTaskProgress !== 'function') return;
+      void api.getTaskProgress(server.id).then((res) => {
+        if (!res.active || !res.progress || res.progress.operation !== 'download_zip') return;
+        const p = res.progress;
+        let sub = p.message || label;
+        if (p.bytes_total && p.bytes_total > 0) {
+          sub = `${formatSize(p.bytes_done || 0)} / ${formatSize(p.bytes_total)}${p.message ? ` • ${p.message}` : ''}`;
+        }
+        setActiveTask({
+          title: p.stage_title || 'Preparing zip download...',
+          subtext: sub,
+          percent: p.percent,
+          showPercent: true,
+          cancellable: true,
+        });
+      }).catch(() => {});
+    }, 1000);
+    try {
+      const { blob, filename } = await api.downloadFilesAsZip(server.id, paths);
+      triggerBlobDownload(blob, filename || fallbackName);
+      setActiveTask({
+        title: 'Download started',
+        subtext: filename || fallbackName,
+        percent: 100,
+        showPercent: true,
+      });
+      setTimeout(() => {
+        setActiveTask((curr) => (curr?.title === 'Download started' ? null : curr));
+      }, 1500);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.detail : 'Download failed');
+      setActiveTask(null);
+    } finally {
+      window.clearInterval(pollTimer);
+      setDownloadingTarget(null);
+      setCancellingTask(false);
+      setBusy(false);
+    }
+  }
+
+  async function handleDownloadEntryAsZip(entry: FileEntry) {
+    await handleDownloadZip([joinPath(cwd, entry.name)], entry.name, `${entry.name}.zip`, entry.name);
+  }
+
+  async function handleDownloadSelectedAsZip() {
+    const names = entries.filter((entry) => selectedNames.has(entry.name)).map((entry) => entry.name);
+    if (names.length === 0) return;
+    const paths = names.map((name) => joinPath(cwd, name));
+    const currentFolder = segments().at(-1);
+    const fallbackName = names.length === 1
+      ? `${names[0]}.zip`
+      : currentFolder
+        ? `${currentFolder}-files.zip`
+        : `${server.name || 'server'}-files.zip`;
+    await handleDownloadZip(paths, names.length === 1 ? names[0] : `${names.length} items`, fallbackName);
+  }
+
+  async function handleDownloadCurrentFolderAsZip() {
+    const currentFolder = segments().at(-1);
+    const fallbackName = currentFolder ? `${currentFolder}.zip` : `${server.name || 'server'}-files.zip`;
+    await handleDownloadZip([cwd], cwd || 'server root', fallbackName);
   }
 
   function selectEntry(name: string, modifiers: { shiftKey: boolean; ctrlKey: boolean; metaKey: boolean }) {
     if (busy) return;
-    const anchorIndex = entries.findIndex((entry) => entry.name === selectionAnchor.current);
-    const targetIndex = entries.findIndex((entry) => entry.name === name);
+    const anchorIndex = visibleEntries.findIndex((entry) => entry.name === selectionAnchor.current);
+    const targetIndex = visibleEntries.findIndex((entry) => entry.name === name);
     if (modifiers.shiftKey && anchorIndex >= 0 && targetIndex >= 0) {
-      const range = entries.slice(Math.min(anchorIndex, targetIndex), Math.max(anchorIndex, targetIndex) + 1);
+      const range = visibleEntries.slice(Math.min(anchorIndex, targetIndex), Math.max(anchorIndex, targetIndex) + 1);
       setSelectedNames((previous) => new Set([
         ...(modifiers.ctrlKey || modifiers.metaKey ? previous : []),
         ...range.map((entry) => entry.name),
@@ -459,7 +635,14 @@ export function FileManager({ server, onNBTDirtyChange }: { server: Server; onNB
       { title: 'Copy item', confirmLabel: 'Copy' },
     );
     if (!target || !target.trim()) return;
-    await run(() => api.copyFile(server.id, joinPath(cwd, entry.name), target.trim()));
+    setActiveTask({ title: `Copying ${entry.name}...`, subtext: 'Preparing files...' });
+    try {
+      await run(() => api.copyFile(server.id, joinPath(cwd, entry.name), target.trim()));
+    } finally {
+      setTimeout(() => {
+        setActiveTask((curr) => (curr?.percent === 100 || curr?.percent === undefined ? null : curr));
+      }, 400);
+    }
   }
 
   async function handleMove(entry: FileEntry) {
@@ -482,8 +665,15 @@ export function FileManager({ server, onNBTDirtyChange }: { server: Server; onNB
     );
     if (target === null) return;
     const sources = names.map((n) => joinPath(cwd, n));
-    await run(() => api.copyFiles(server.id, sources, target.trim()));
-    setSelectedNames(new Set());
+    setActiveTask({ title: `Copying ${names.length} items...`, subtext: 'Preparing files...' });
+    try {
+      await run(() => api.copyFiles(server.id, sources, target.trim()));
+      setSelectedNames(new Set());
+    } finally {
+      setTimeout(() => {
+        setActiveTask((curr) => (curr?.percent === 100 || curr?.percent === undefined ? null : curr));
+      }, 400);
+    }
   }
 
   async function handleMoveSelected() {
@@ -615,7 +805,7 @@ export function FileManager({ server, onNBTDirtyChange }: { server: Server; onNB
       <div className="space-y-4">
       <div><h2 className="section-heading">Files</h2><p className="mt-1 text-sm text-muted-foreground">Browse server files and edit configuration.</p></div>
       {/* Toolbar */}
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2 rounded-xl border bg-card p-2.5">
         <input
           ref={fileInputRef}
           type="file"
@@ -638,6 +828,24 @@ export function FileManager({ server, onNBTDirtyChange }: { server: Server; onNB
         </Button>
         <Button variant="outline" size="sm" onClick={() => setShowUrlInput((v) => !v)} disabled={!canWrite || busy}>
           <Globe className="h-4 w-4" /> From URL
+        </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => void (selectedNames.size > 0 ? handleDownloadSelectedAsZip() : handleDownloadCurrentFolderAsZip())}
+          disabled={busy || (selectedNames.size === 0 && entries.length === 0)}
+          title={selectedNames.size > 0 ? 'Download selected items as zip' : cwd ? 'Download current folder as zip' : 'Download all server files as zip'}
+        >
+          {downloadingTarget === '__toolbar_zip__' ? (
+            <Loader2 className="h-4 w-4 animate-spin text-primary" />
+          ) : (
+            <Download className="h-4 w-4" />
+          )}{' '}
+          {downloadingTarget === '__toolbar_zip__'
+            ? 'Preparing zip...'
+            : selectedNames.size > 0
+              ? `Download zip (${selectedNames.size})`
+              : 'Download zip'}
         </Button>
         <Button
           variant="outline"
@@ -715,33 +923,60 @@ export function FileManager({ server, onNBTDirtyChange }: { server: Server; onNB
 
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
 
-      {/* Active Long-Running Task Progress Bar (Unzip, Archive, URL Download) */}
+      {/* Active Long-Running Task Progress Bar (Download, Unzip, Archive, Copy, URL Download) */}
       {activeTask && (
-        <div className="space-y-2 rounded-xl border border-primary/20 bg-primary/5 p-3.5 animate-fadeIn">
-          <ProgressBar
-            value={activeTask.percent}
-            label={
-              <span className="flex items-center gap-2 font-medium">
-                <Loader2 className="h-4 w-4 animate-spin text-primary shrink-0" />
-                <span>{activeTask.title}</span>
-              </span>
-            }
-            subtext={activeTask.subtext}
-            showPercent={activeTask.showPercent ?? (activeTask.percent !== undefined)}
-            variant="default"
-            size="md"
-          />
+        <div
+          role="status"
+          aria-live="polite"
+          className="sticky top-16 z-20 flex flex-wrap items-center gap-3 rounded-xl border border-primary/30 bg-card p-3.5 shadow-md"
+        >
+          <div className="min-w-0 flex-1">
+            <ProgressBar
+              value={activeTask.percent}
+              label={
+                <span className="flex items-center gap-2 font-medium">
+                  <Loader2 className="h-4 w-4 animate-spin text-primary shrink-0" />
+                  <span>{activeTask.title}</span>
+                </span>
+              }
+              subtext={activeTask.subtext}
+              showPercent={activeTask.showPercent ?? (activeTask.percent !== undefined)}
+              variant="default"
+              size="md"
+            />
+          </div>
+          {activeTask.cancellable && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-7 shrink-0 px-2.5 text-xs text-destructive hover:text-destructive"
+              disabled={cancellingTask}
+              onClick={async () => {
+                setCancellingTask(true);
+                try {
+                  await api.cancelTask(server.id);
+                } catch {
+                  /* ignore cancel error */
+                } finally {
+                  setCancellingTask(false);
+                }
+              }}
+            >
+              {cancellingTask ? <Loader2 className="h-3 w-3 animate-spin" /> : 'Cancel'}
+            </Button>
+          )}
         </div>
       )}
 
       {/* Upload Progress Bar */}
       {uploadProgress !== null && (
-        <div className="space-y-2 rounded-xl border border-primary/20 bg-primary/5 p-3.5 animate-fadeIn">
+        <div role="status" aria-live="polite" className="sticky top-16 z-20 space-y-2 rounded-xl border border-primary/30 bg-card p-3.5 shadow-md">
           <ProgressBar
             value={uploadProgress}
             label={
               <span className="flex items-center gap-2 truncate font-medium">
-                <Upload className="h-4 w-4 text-primary  shrink-0" />
+                <Upload className="h-4 w-4 text-primary shrink-0" />
                 <span className="truncate">Uploading {uploadStats?.fileName || 'files'}...</span>
               </span>
             }
@@ -758,40 +993,83 @@ export function FileManager({ server, onNBTDirtyChange }: { server: Server; onNB
 
       <div className={`grid items-start gap-5 ${editorPath ? 'xl:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)]' : ''}`}>
         {/* Left: browser */}
-        <div className="min-w-0 rounded-lg border bg-card">
-          {/* Breadcrumb */}
-          <div className="flex min-w-0 flex-wrap items-center gap-1 border-b px-4 py-3 text-sm">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => setCwd('')}
-              className="inline-flex items-center rounded px-1.5 py-0.5 font-medium text-muted-foreground hover:bg-secondary hover:text-foreground"
-            >
-              <Folder className="mr-1 h-4 w-4 text-amber-600" /> server root
-            </button>
-            {segments().map((seg, i) => (
-              <span key={`${i}-${seg}`} className="inline-flex items-center gap-1">
-                <span className="text-muted-foreground/50">/</span>
-                <button
+        <div className="min-w-0 overflow-hidden rounded-[14px] border bg-card">
+          {/* Breadcrumb + quick search/sort */}
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-b bg-card px-3.5 py-2.5 text-sm">
+            <div className="flex min-w-0 flex-wrap items-center gap-1">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setCwd('')}
+                className="inline-flex items-center rounded-md px-2 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+              >
+                <Folder className="mr-1.5 h-3.5 w-3.5 text-amber-500" /> server root
+              </button>
+              {segments().map((seg, i) => (
+                <span key={`${i}-${seg}`} className="inline-flex items-center gap-1">
+                  <span className="text-muted-foreground/45">/</span>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => navigate(i + 1)}
+                    className="max-w-[9rem] truncate rounded-md px-2 py-1 font-mono text-xs font-medium text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+                  >
+                    {seg}
+                  </button>
+                </span>
+              ))}
+              {(cwd === '' || cwd.includes('/')) && (
+                <Button aria-label="Go up" variant="ghost" size="icon" title="Go up" disabled={busy} onClick={goUp} className="ml-0.5 h-7 w-7">
+                  <ArrowUp className="h-3.5 w-3.5" />
+                </Button>
+              )}
+            </div>
+            {entries.length > 0 && (
+              <div className="flex w-full items-center gap-1.5 sm:w-auto">
+                <div className="relative flex-1 sm:w-44">
+                  <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-muted-foreground" />
+                  <input
+                    type="text"
+                    value={fileFilter}
+                    onChange={(e) => setFileFilter(e.target.value)}
+                    aria-label="Filter files"
+                    placeholder="Filter folder…"
+                    className="h-7 w-full rounded-lg border border-input bg-card pl-7 pr-6 text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-2 focus:ring-ring/25"
+                  />
+                  {fileFilter && (
+                    <button
+                      type="button"
+                      onClick={() => setFileFilter('')}
+                      aria-label="Clear file filter"
+                      className="absolute right-1.5 top-1.5 text-muted-foreground hover:text-foreground"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  )}
+                </div>
+                <Button
                   type="button"
-                  disabled={busy}
-                  onClick={() => navigate(i + 1)}
-                  className="max-w-[9rem] truncate rounded px-1.5 py-0.5 font-medium text-muted-foreground hover:bg-secondary hover:text-foreground"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 gap-1 px-2 text-[11px]"
+                  aria-label="Cycle file sort order"
+                  title={`Sort: ${sortBy}`}
+                  onClick={() =>
+                    setSortBy((prev) =>
+                      prev === 'default' ? 'name' : prev === 'name' ? 'size' : prev === 'size' ? 'modified' : 'default',
+                    )
+                  }
                 >
-                  {seg}
-                </button>
-              </span>
-            ))}
-            {(cwd === '' || cwd.includes('/')) && (
-              <Button aria-label="Go up" variant="ghost" size="icon" title="Go up" disabled={busy} onClick={goUp} className="ml-1 h-6 w-6">
-                <ArrowUp className="h-3.5 w-3.5" />
-              </Button>
+                  <ArrowUpDown className="h-3 w-3" />
+                  <span className="capitalize">{sortBy === 'default' ? 'Sort' : sortBy}</span>
+                </Button>
+              </div>
             )}
           </div>
 
           {/* Selection header */}
           {entries.length > 0 && (
-            <div className="flex items-center justify-between border-b px-3 py-1.5 text-xs text-muted-foreground bg-muted/20">
+            <div className="flex items-center justify-between border-b bg-muted/50 px-3.5 py-2 text-xs text-muted-foreground">
               <label className="flex items-center gap-1.5 cursor-pointer hover:text-foreground select-none">
                 <input
                   type="checkbox"
@@ -818,7 +1096,10 @@ export function FileManager({ server, onNBTDirtyChange }: { server: Server; onNB
             {entries.length === 0 && (
               <div className="empty-state"><Folder /><h3 className="section-heading">Empty folder</h3><p>Upload a file or create a folder using the controls above.</p></div>
             )}
-            {entries.map((e) => {
+            {entries.length > 0 && visibleEntries.length === 0 && (
+              <div className="empty-state"><Search /><h3 className="section-heading">No matching files</h3><p>No items match &ldquo;{fileFilter}&rdquo; in this folder.</p><Button variant="outline" size="sm" className="mt-4" onClick={() => setFileFilter('')}>Clear filter</Button></div>
+            )}
+            {visibleEntries.map((e) => {
               const editable = isEditable(e);
               const isSelected = selectedNames.has(e.name);
               const multipleSelected = isSelected && selectedNames.size > 1;
@@ -874,15 +1155,35 @@ export function FileManager({ server, onNBTDirtyChange }: { server: Server; onNB
                     <span className="mr-auto text-xs text-muted-foreground sm:mr-1">
                       {e.is_directory ? '' : formatSize(e.size_bytes)}
                     </span>
-                    {!e.is_directory && (
+                    {e.is_directory ? (
                       <Button
                         variant="ghost"
                         size="icon"
-                        title="Download"
+                        title={downloadingTarget === e.name ? 'Preparing zip download...' : 'Download as zip'}
+                        aria-label="Download as zip"
+                        disabled={busy}
+                        onClick={() => void handleDownloadEntryAsZip(e)}
+                      >
+                        {downloadingTarget === e.name ? (
+                          <Loader2 className="h-4 w-4 animate-spin text-primary" />
+                        ) : (
+                          <Download className="h-4 w-4" />
+                        )}
+                      </Button>
+                    ) : (
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        title={downloadingTarget === e.name ? 'Preparing download...' : 'Download'}
                         aria-label="Download"
+                        disabled={busy}
                         onClick={() => void handleDownload(e)}
                       >
-                        <Download className="h-4 w-4" />
+                        {downloadingTarget === e.name ? (
+                          <Loader2 className="h-4 w-4 animate-spin text-primary" />
+                        ) : (
+                          <Download className="h-4 w-4" />
+                        )}
                       </Button>
                     )}
                     {!e.is_directory && isNBTFile(e.name) && (
@@ -950,6 +1251,7 @@ export function FileManager({ server, onNBTDirtyChange }: { server: Server; onNB
                 <ContextMenuContent aria-label={multipleSelected ? `Actions for ${selectedNames.size} selected items` : `Actions for ${e.name}`}>
                   <ContextMenuLabel>{multipleSelected ? `${selectedNames.size} items selected` : e.name}</ContextMenuLabel>
                   {multipleSelected ? <>
+                    <ContextMenuItem disabled={busy} onSelect={() => void handleDownloadSelectedAsZip()}><Download />Download as zip ({selectedNames.size})</ContextMenuItem>
                     <ContextMenuItem disabled={!canWrite || busy} onSelect={() => void handleArchiveSelected()}><Archive />Zip selected ({selectedNames.size})</ContextMenuItem>
                     <ContextMenuItem disabled={!canWrite || busy} onSelect={() => void handleCopySelected()}><Copy />Copy selected ({selectedNames.size})</ContextMenuItem>
                     <ContextMenuItem disabled={!canWrite || busy} onSelect={() => void handleMoveSelected()}><FolderInput />Move selected ({selectedNames.size})</ContextMenuItem>
@@ -962,7 +1264,16 @@ export function FileManager({ server, onNBTDirtyChange }: { server: Server; onNB
                     {e.is_directory ? <Folder /> : isNBTFile(e.name) ? <Database /> : <Pencil />}
                     {e.is_directory ? 'Open folder' : isNBTFile(e.name) ? 'Open as NBT' : 'Edit'}
                   </ContextMenuItem>}
-                  {!e.is_directory && <ContextMenuItem disabled={busy} onSelect={() => void handleDownload(e)}><Download />Download</ContextMenuItem>}
+                  {e.is_directory ? (
+                    <ContextMenuItem disabled={busy} onSelect={() => void handleDownloadEntryAsZip(e)}><Download />Download as zip</ContextMenuItem>
+                  ) : (
+                    <>
+                      <ContextMenuItem disabled={busy} onSelect={() => void handleDownload(e)}><Download />Download</ContextMenuItem>
+                      {!e.name.toLowerCase().endsWith('.zip') && (
+                        <ContextMenuItem disabled={busy} onSelect={() => void handleDownloadEntryAsZip(e)}><FileArchive />Download as zip</ContextMenuItem>
+                      )}
+                    </>
+                  )}
                   <ContextMenuSeparator />
                   {!e.is_directory && e.name.toLowerCase().endsWith('.zip') ?
                     <ContextMenuItem disabled={!canWrite || busy} onSelect={() => void handleUnzip(e)}><Layers />Unzip archive</ContextMenuItem> :
@@ -987,11 +1298,13 @@ export function FileManager({ server, onNBTDirtyChange }: { server: Server; onNB
             <ContextMenuItem disabled={!canWrite || busy} onSelect={() => void handleMkdir()}><FolderPlus />New folder</ContextMenuItem>
             <ContextMenuItem disabled={!canWrite || busy} onSelect={() => fileInputRef.current?.click()}><Upload />Upload files</ContextMenuItem>
             <ContextMenuItem disabled={!canWrite || busy} onSelect={() => setShowUrlInput(true)}><Globe />Download from URL</ContextMenuItem>
+            <ContextMenuItem disabled={busy || entries.length === 0} onSelect={() => void handleDownloadCurrentFolderAsZip()}><Download />{cwd ? 'Download folder as zip' : 'Download all as zip'}</ContextMenuItem>
             {clipboard && (
               <ContextMenuItem disabled={!canWrite || busy} onSelect={() => void handlePaste()}><ClipboardPaste />Paste {clipboard.op} ({clipboard.sources.length} items)</ContextMenuItem>
             )}
             {selectedNames.size > 0 && <>
               <ContextMenuSeparator />
+              <ContextMenuItem disabled={busy} onSelect={() => void handleDownloadSelectedAsZip()}><Download />Download selected as zip ({selectedNames.size})</ContextMenuItem>
               <ContextMenuItem disabled={!canWrite || busy} onSelect={() => void handleArchiveSelected()}><Archive />Zip selected ({selectedNames.size})</ContextMenuItem>
               <ContextMenuItem disabled={!canWrite || busy} onSelect={() => void handleCopySelected()}><Copy />Copy selected ({selectedNames.size})</ContextMenuItem>
               <ContextMenuItem disabled={!canWrite || busy} onSelect={() => void handleMoveSelected()}><FolderInput />Move selected ({selectedNames.size})</ContextMenuItem>
@@ -1004,7 +1317,7 @@ export function FileManager({ server, onNBTDirtyChange }: { server: Server; onNB
         </div>
 
         {/* Right: editor */}
-        {(editorPath !== null || editorBusy) && <div className="min-w-0 rounded-lg border bg-card">
+        {(editorPath !== null || editorBusy) && <div className="min-w-0 overflow-hidden rounded-[14px] border bg-card">
           {editorPath === null && !editorBusy ? (
             <div className="flex h-full min-h-[20rem] flex-col items-center justify-center gap-2 p-6 text-center text-sm text-muted-foreground">
               <FileText className="h-10 w-10 text-muted-foreground/40" />
@@ -1012,44 +1325,59 @@ export function FileManager({ server, onNBTDirtyChange }: { server: Server; onNB
             </div>
           ) : (
             <div className="flex h-full flex-col">
-              <div className="flex items-center justify-between gap-2 border-b px-3 py-2">
+              <div className="flex items-center justify-between gap-2 border-b bg-card px-3.5 py-2.5">
                 <div className="flex min-w-0 items-center gap-2">
-                  <FileText className="h-4 w-4 shrink-0 text-sky-600" />
-                  <span className="truncate font-mono text-sm">{editorPath ?? ''}</span>
+                  <FileText className="h-4 w-4 shrink-0 text-primary" />
+                  <span className="truncate font-mono text-xs font-medium sm:text-sm">{editorPath ?? ''}</span>
                   {editorDirty && (
-                    <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-xs text-amber-700 dark:text-amber-400">
+                    <span className="shrink-0 rounded-full border border-amber-500/35 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-300">
                       unsaved
                     </span>
                   )}
                 </div>
-                <div className="flex shrink-0 flex-wrap items-center justify-end gap-1">
+                <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
                   <Button
                     size="sm"
                     onClick={() => void saveEditor()}
                     disabled={!canWrite || busy || editorBusy || !editorPath || editorRevision === null}
                   >
-                    <Save className="h-4 w-4" /> {editorBusy ? 'Saving...' : 'Save'}
+                    <Save className="h-3.5 w-3.5" /> {editorBusy ? 'Saving...' : 'Save'}
                   </Button>
-                  <Button variant="ghost" size="icon" disabled={editorBusy} onClick={() => void closeEditor()} title="Close" aria-label="Close editor">
+                  <Button variant="ghost" size="icon" className="h-9 w-9" disabled={editorBusy} onClick={() => void closeEditor()} title="Close" aria-label="Close editor">
                     <X className="h-4 w-4" />
                   </Button>
                 </div>
               </div>
-              {editorError && !editorConflict && <p role="alert" className="border-b px-3 py-2 text-sm text-destructive">{editorError}</p>}
-              <Textarea
-                aria-label="File content"
-                disabled={!canWrite || busy || editorBusy || editorRevision === null}
-                className="min-h-[26rem] flex-1 resize-none rounded-none border-0 bg-transparent font-mono text-xs leading-relaxed whitespace-pre focus-visible:ring-0"
-                value={editorContent}
-                spellCheck={false}
-                onChange={(e) => {
-                  setEditorContent(e.target.value);
-                  setEditorDirty(true);
-                }}
-                placeholder="# Edit file content"
-              />
-              <div className="border-t px-3 py-2 text-xs text-muted-foreground">
-                Editing from server root: <span className="font-mono">{cwd ? `${cwd}` : '/ (data)'}</span>
+              {editorError && !editorConflict && <p role="alert" className="border-b border-destructive/30 bg-destructive/10 px-3.5 py-2 text-sm text-destructive">{editorError}</p>}
+              <div className="relative flex h-[28rem] min-h-[24rem] overflow-hidden bg-background/50 dark:bg-console">
+                <div
+                  ref={gutterRef}
+                  aria-hidden="true"
+                  className="select-none overflow-hidden border-r bg-muted/30 px-2.5 py-2 text-right font-mono text-xs leading-6 tabular-nums text-muted-foreground/60"
+                >
+                  {Array.from({ length: Math.max(1, editorContent.split('\n').length) }, (_, idx) => (
+                    <div key={idx}>{idx + 1}</div>
+                  ))}
+                </div>
+                <Textarea
+                  aria-label="File content"
+                  disabled={!canWrite || busy || editorBusy || editorRevision === null}
+                  className="h-full min-h-0 flex-1 resize-none overflow-auto rounded-none border-0 bg-transparent px-3 py-2 font-mono text-xs leading-6 whitespace-pre focus-visible:bg-transparent focus-visible:ring-0"
+                  value={editorContent}
+                  spellCheck={false}
+                  onScroll={(e) => {
+                    if (gutterRef.current) gutterRef.current.scrollTop = e.currentTarget.scrollTop;
+                  }}
+                  onChange={(e) => {
+                    setEditorContent(e.target.value);
+                    setEditorDirty(true);
+                  }}
+                  placeholder="# Edit file content"
+                />
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t bg-muted/50 px-3.5 py-2 text-xs text-muted-foreground">
+                <span>Editing from: <span className="font-mono text-foreground/85">{cwd ? `${cwd}` : '/ (data)'}</span></span>
+                <span className="tabular-nums">{editorContent.split('\n').length} lines</span>
               </div>
             </div>
           )}

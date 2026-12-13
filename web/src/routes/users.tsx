@@ -138,11 +138,11 @@ function UsersRoute() {
           </div>
         </div>
 
-        {notice && <p role="status" className="mb-4 text-sm text-primary">{notice}</p>}
+        {notice && <p role="status" className="mb-4 rounded-xl border border-primary/30 bg-accent px-4 py-2.5 text-sm font-medium text-accent-foreground">{notice}</p>}
         {error && (
-          <div role="alert" className="mb-4 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive">
-            {error}
-            <Button variant="outline" size="sm" className="ml-3" onClick={() => void reload()}>Retry loading users</Button>
+          <div role="alert" className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-destructive/40 bg-destructive/10 px-4 py-2.5 text-sm text-destructive">
+            <span>{error}</span>
+            <Button variant="outline" size="sm" onClick={() => void reload()}>Retry loading users</Button>
           </div>
         )}
 
@@ -236,13 +236,18 @@ function UsersRoute() {
                 ) : (
                   <div className="flex items-start justify-between gap-4">
                     <div className="min-w-0">
-                      <div className="mb-2 flex flex-wrap items-center gap-2"><Badge variant="outline">{catalog?.roles.find((role) => role.id === u.role)?.label ?? u.role}</Badge>{u.disabled && <Badge variant="outline">Disabled</Badge>}{u.id === currentUser?.id && <span className="text-xs text-muted-foreground">You</span>}</div>
+                      <div className="mb-2 flex flex-wrap items-center gap-2"><Badge variant="outline">{catalog?.roles?.find((role) => role.id === u.role)?.label ?? u.role}</Badge>{u.disabled && <Badge variant="outline">Disabled</Badge>}{u.id === currentUser?.id && <span className="text-xs text-muted-foreground">You</span>}</div>
                       <p className="truncate font-medium">{u.email}</p>
-                      <p className="text-sm text-muted-foreground">
-                        Created {new Date(u.created_at).toLocaleDateString()}
-                        {u.totp_enabled ? ' · TOTP enabled' : ''}
-                        {' · '}{u.role === 'administrator' || u.all_servers ? 'All servers' : `${u.server_ids?.length ?? 0} selected servers`}
-                      </p>
+                      <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                        <span>Created {new Date(u.created_at).toLocaleDateString()}</span>
+                        {u.totp_enabled && (
+                          <span className="inline-flex items-center gap-1 rounded-md bg-accent px-1.5 py-0.5 font-medium text-accent-foreground">
+                            <ShieldCheck className="h-3 w-3 shrink-0" />
+                            <span>2FA Enabled</span>
+                          </span>
+                        )}
+                        <span>{u.role === 'administrator' || u.all_servers ? 'All servers' : `${u.server_ids?.length ?? 0} selected servers`}</span>
+                      </div>
                     </div>
                     <div className="flex shrink-0 gap-2">
                       <Button size="sm" variant="outline" onClick={() => startEdit(u)}>

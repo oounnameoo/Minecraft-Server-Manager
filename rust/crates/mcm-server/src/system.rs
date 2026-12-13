@@ -2,11 +2,11 @@ use crate::auth::User;
 use crate::error::ApiError;
 use crate::jars::{list_builds, list_versions};
 use crate::ports::{create_reservation, delete_reservation, list_reservations};
-use crate::servers::ServerStore;
+use crate::servers::{ServerStore, check_server_perm};
 use axum::{
     Extension, Json,
     body::{Body, Bytes},
-    extract::{Path, Query, RawQuery, State},
+    extract::{Multipart, Path, Query, RawQuery, State},
     http::{HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -23,6 +23,7 @@ pub async fn handle_runtime_status(
     let java_ver = store.runtime.java_version_string().await;
     Ok(Json(serde_json::json!({
         "runtime": "native",
+        "arch": std::env::consts::ARCH,
         "connected": java_ver.is_some(),
         "version": java_ver.unwrap_or_else(|| "java not found".to_string()),
         "backend": "rust",
@@ -68,12 +69,18 @@ pub async fn handle_system_capacity(
         net_tx_bytes = tx;
     }
 
+    let host_cpu_percent = if cpu_cores > 0 {
+        (cpu_percent / cpu_cores as f64).min(100.0)
+    } else {
+        cpu_percent
+    };
+
     Ok(Json(serde_json::json!({
         "runtime": "",
         "cpu_cores": cpu_cores,
         "memory_total_bytes": memory_total_bytes,
         "usage": {
-            "cpu_percent": cpu_percent,
+            "cpu_percent": host_cpu_percent,
             "memory_bytes": memory_bytes,
             "net_rx_bytes": net_rx_bytes,
             "net_tx_bytes": net_tx_bytes,
@@ -91,16 +98,53 @@ pub async fn handle_system_capacity(
     })))
 }
 
-async fn read_total_memory_bytes() -> u64 {
-    if let Ok(meminfo) = tokio::fs::read_to_string("/proc/meminfo").await {
-        for line in meminfo.lines() {
-            if let Some(rest) = line.strip_prefix("MemTotal:")
-                && let Some(kb_str) = rest.split_whitespace().next()
-                && let Ok(kb) = kb_str.parse::<u64>()
-            {
-                return kb * 1024;
-            }
+async fn read_memtotal_from_path(path: &str) -> Option<u64> {
+    let meminfo = tokio::fs::read_to_string(path).await.ok()?;
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:")
+            && let Some(kb_str) = rest.split_whitespace().next()
+            && let Ok(kb) = kb_str.parse::<u64>()
+            && kb > 0
+        {
+            return Some(kb * 1024);
         }
+    }
+    None
+}
+
+async fn read_total_memory_bytes() -> u64 {
+    if let Ok(raw) = std::env::var("MCM_HOST_MEMORY_MB")
+        && let Ok(mb) = raw.trim().parse::<u64>()
+        && mb > 0
+    {
+        return mb * 1024 * 1024;
+    }
+
+    // Prefer host-mounted /host/proc/meminfo (preserves LXC/lxcfs memory limits
+    // inside nested Docker containers) before falling back to container /proc/meminfo.
+    let mut host_total: u64 = 0;
+    for path in ["/host/proc/meminfo", "/proc/meminfo"] {
+        if let Some(bytes) = read_memtotal_from_path(path).await {
+            host_total = bytes;
+            break;
+        }
+    }
+
+    // Respect container cgroup memory limits when configured and stricter
+    for cg_path in [
+        "/sys/fs/cgroup/memory.max",
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+    ] {
+        if let Ok(raw) = tokio::fs::read_to_string(cg_path).await
+            && let Ok(limit) = raw.trim().parse::<u64>()
+            && limit > 0
+            && (host_total == 0 || limit < host_total)
+        {
+            return limit;
+        }
+    }
+    if host_total > 0 {
+        return host_total;
     }
     if let Ok(out) = tokio::process::Command::new("sysctl")
         .args(["-n", "hw.memsize"])
@@ -386,12 +430,49 @@ pub async fn handle_delete_port_reservation(
 }
 
 pub async fn handle_get_settings(
+    State(store): State<ServerStore>,
     Extension(user): Extension<User>,
 ) -> Result<impl IntoResponse, ApiError> {
     if !user.has_permission("settings.manage") {
         return Err(ApiError::forbidden("missing permission settings.manage"));
     }
-    Ok(Json(serde_json::json!({ "settings": {} })))
+    let conn = store.db.lock().unwrap();
+    let mut stmt = conn.prepare("SELECT key, COALESCE(value, '') FROM settings")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut map = serde_json::Map::new();
+    for row in rows {
+        let (k, v) = row?;
+        if k != "discord_notifications" && k != "curseforge_api_key" {
+            map.insert(k, serde_json::Value::String(v));
+        }
+    }
+    Ok(Json(serde_json::json!({ "settings": map })))
+}
+
+#[derive(Deserialize)]
+pub struct PutSettingsReq {
+    pub settings: std::collections::HashMap<String, String>,
+}
+
+pub async fn handle_put_settings(
+    State(store): State<ServerStore>,
+    Extension(user): Extension<User>,
+    Json(req): Json<PutSettingsReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    if !user.has_permission("settings.manage") {
+        return Err(ApiError::forbidden("missing permission settings.manage"));
+    }
+    {
+        let conn = store.db.lock().unwrap();
+        for (k, v) in &req.settings {
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![k, v],
+            )?;
+        }
+    }
+    Ok(Json(serde_json::json!({ "settings": req.settings })))
 }
 
 fn with_db<T>(
@@ -409,7 +490,7 @@ fn with_db<T>(
     f(&conn).map_err(|e| ApiError::internal(format!("db error: {e}")))
 }
 
-fn load_curseforge_key(
+pub(crate) fn load_curseforge_key(
     db: &std::sync::Mutex<rusqlite::Connection>,
 ) -> (Option<String>, &'static str) {
     if let Ok(val) = std::env::var("MCM_CURSEFORGE_API_KEY")
@@ -679,9 +760,7 @@ pub async fn handle_download_mod(
     Path(id): Path<String>,
     Json(req): Json<DownloadModReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    if !user.has_permission("servers.files") && !user.has_permission("servers.manage") {
-        return Err(ApiError::forbidden("missing permission"));
-    }
+    check_server_perm(&user, &id, "mods.manage")?;
     let srv = store.get(&id)?;
     let kind = mods_folder_for_type(&srv.server_type);
     let dir = store.server_dir(&id).join(kind);
@@ -732,14 +811,278 @@ pub async fn handle_download_mod(
     })))
 }
 
+pub async fn handle_upload_mod(
+    State(store): State<ServerStore>,
+    Extension(user): Extension<User>,
+    Path(id): Path<String>,
+    mut multipart: Multipart,
+) -> Result<impl IntoResponse, ApiError> {
+    check_server_perm(&user, &id, "mods.manage")?;
+    let srv = store.get(&id)?;
+    let kind = mods_folder_for_type(&srv.server_type);
+    let dir = store.server_dir(&id).join(kind);
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|e| ApiError::internal(format!("create {kind} dir: {e}")))?;
+
+    let mut uploaded: Option<(String, Vec<u8>)> = None;
+    let mut delete_old: Option<String> = None;
+    let mut project_id: Option<String> = None;
+    let mut project_slug: Option<String> = None;
+    let mut provider: Option<String> = None;
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| ApiError::bad_request(format!("read upload: {e}")))?
+    {
+        let fname = field.name().unwrap_or_default().to_string();
+        if fname == "file" {
+            let file_name = field
+                .file_name()
+                .map(String::from)
+                .ok_or_else(|| ApiError::bad_request("missing filename"))?;
+            let bytes = field
+                .bytes()
+                .await
+                .map_err(|e| ApiError::internal(format!("read mod bytes: {e}")))?;
+            uploaded = Some((file_name, bytes.to_vec()));
+        } else if let Ok(text) = field.text().await {
+            match fname.as_str() {
+                "delete_old_name" if !text.trim().is_empty() => delete_old = Some(text),
+                "project_id" if !text.trim().is_empty() => project_id = Some(text),
+                "project_slug" if !text.trim().is_empty() => project_slug = Some(text),
+                "provider" if !text.trim().is_empty() => provider = Some(text),
+                _ => {}
+            }
+        }
+    }
+
+    let (raw_name, bytes) = uploaded.ok_or_else(|| ApiError::bad_request("missing file"))?;
+    let filename = sanitize_jar_filename(&raw_name)?;
+    tokio::fs::write(dir.join(&filename), &bytes)
+        .await
+        .map_err(|e| ApiError::internal(format!("write mod: {e}")))?;
+    if let Some(old) = delete_old
+        && let Ok(old_safe) = sanitize_jar_filename(&old)
+        && old_safe != filename
+    {
+        let _ = std::fs::remove_file(dir.join(&old_safe));
+    }
+    let name = filename
+        .strip_suffix(".jar.disabled")
+        .or_else(|| filename.strip_suffix(".jar"))
+        .unwrap_or(&filename)
+        .to_string();
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "name": name,
+            "file": filename,
+            "enabled": !filename.ends_with(".disabled"),
+            "project_id": project_id,
+            "project_slug": project_slug,
+            "provider": provider,
+        })),
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct ToggleModReq {
+    pub enabled: bool,
+}
+
+pub async fn handle_toggle_mod(
+    State(store): State<ServerStore>,
+    Extension(user): Extension<User>,
+    Path((id, name)): Path<(String, String)>,
+    Json(req): Json<ToggleModReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    check_server_perm(&user, &id, "mods.manage")?;
+    let srv = store.get(&id)?;
+    let kind = mods_folder_for_type(&srv.server_type);
+    let dir = store.server_dir(&id).join(kind);
+    let safe = sanitize_jar_filename(&name)?;
+    let base = safe
+        .strip_suffix(".jar.disabled")
+        .or_else(|| safe.strip_suffix(".jar"))
+        .unwrap_or(&safe);
+    let enabled_path = dir.join(format!("{base}.jar"));
+    let disabled_path = dir.join(format!("{base}.jar.disabled"));
+
+    let target_file = if req.enabled {
+        if disabled_path.is_file() {
+            tokio::fs::rename(&disabled_path, &enabled_path)
+                .await
+                .map_err(|e| ApiError::internal(format!("enable mod: {e}")))?;
+        } else if !enabled_path.is_file() {
+            return Err(ApiError::not_found("mod not found"));
+        }
+        format!("{base}.jar")
+    } else {
+        if enabled_path.is_file() {
+            tokio::fs::rename(&enabled_path, &disabled_path)
+                .await
+                .map_err(|e| ApiError::internal(format!("disable mod: {e}")))?;
+        } else if !disabled_path.is_file() {
+            return Err(ApiError::not_found("mod not found"));
+        }
+        format!("{base}.jar.disabled")
+    };
+
+    Ok(Json(serde_json::json!({
+        "name": base,
+        "file": target_file,
+        "enabled": req.enabled,
+    })))
+}
+
+pub async fn handle_mod_versions(
+    State(store): State<ServerStore>,
+    Extension(user): Extension<User>,
+    Path((id, _name)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    check_server_perm(&user, &id, "mods.read")?;
+    let _ = store.get(&id)?;
+    Ok(Json(serde_json::json!([])))
+}
+
+#[derive(Deserialize)]
+pub struct UpdateModReq {
+    pub url: String,
+    pub filename: String,
+    #[serde(default = "default_delete_old")]
+    pub delete_old: bool,
+    pub project_id: Option<String>,
+    pub project_slug: Option<String>,
+    pub provider: Option<String>,
+}
+
+fn default_delete_old() -> bool {
+    true
+}
+
+pub async fn handle_update_mod(
+    State(store): State<ServerStore>,
+    Extension(user): Extension<User>,
+    Path((id, old_name)): Path<(String, String)>,
+    Json(req): Json<UpdateModReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    let delete_old_name = if req.delete_old {
+        Some(if old_name.ends_with(".jar") {
+            old_name
+        } else {
+            format!("{old_name}.jar")
+        })
+    } else {
+        None
+    };
+    handle_download_mod(
+        State(store),
+        Extension(user),
+        Path(id),
+        Json(DownloadModReq {
+            url: req.url,
+            filename: req.filename,
+            delete_old_name,
+            project_id: req.project_id,
+            project_slug: req.project_slug,
+            provider: req.provider,
+        }),
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+pub struct UpgradeCheckQuery {
+    #[serde(default)]
+    pub target_version: String,
+}
+
+pub async fn handle_mods_upgrade_check(
+    State(store): State<ServerStore>,
+    Extension(user): Extension<User>,
+    Path(id): Path<String>,
+    Query(q): Query<UpgradeCheckQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    check_server_perm(&user, &id, "mods.read")?;
+    let srv = store.get(&id)?;
+    let kind = mods_folder_for_type(&srv.server_type);
+    let dir = store.server_dir(&id).join(kind);
+    let mut mods_map = serde_json::Map::new();
+    let mut total = 0usize;
+    if dir.is_dir()
+        && let Ok(entries) = std::fs::read_dir(&dir)
+    {
+        for entry in entries.flatten() {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if fname.ends_with(".jar") || fname.ends_with(".jar.disabled") {
+                total += 1;
+                let name = fname
+                    .strip_suffix(".jar.disabled")
+                    .or_else(|| fname.strip_suffix(".jar"))
+                    .unwrap_or(&fname)
+                    .to_string();
+                mods_map.insert(
+                    name.clone(),
+                    serde_json::json!({
+                        "mod_name": name,
+                        "mod_file": fname,
+                        "title": name,
+                        "status": "untracked",
+                    }),
+                );
+            }
+        }
+    }
+    Ok(Json(serde_json::json!({
+        "current_version": srv.version,
+        "target_version": if q.target_version.is_empty() { srv.version } else { q.target_version },
+        "server_type": srv.server_type,
+        "total_mods": total,
+        "compatible_count": 0,
+        "update_count": 0,
+        "not_available_count": 0,
+        "untracked_count": total,
+        "ready_to_update": total == 0,
+        "mods": mods_map,
+        "last_checked": chrono::Utc::now().to_rfc3339(),
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct BatchModsReq {
+    #[serde(default)]
+    pub target_version: String,
+}
+
+pub async fn handle_mods_batch_update(
+    State(store): State<ServerStore>,
+    Extension(user): Extension<User>,
+    Path(id): Path<String>,
+    body: Option<Json<BatchModsReq>>,
+) -> Result<impl IntoResponse, ApiError> {
+    check_server_perm(&user, &id, "mods.manage")?;
+    let srv = store.get(&id)?;
+    let target = body
+        .map(|b| b.target_version.clone())
+        .filter(|v| !v.is_empty())
+        .unwrap_or(srv.version);
+    Ok(Json(serde_json::json!({
+        "target_version": target,
+        "total": 0,
+        "updated": 0,
+        "failed": 0,
+        "items": [],
+    })))
+}
+
 pub async fn handle_delete_mod(
     State(store): State<ServerStore>,
     Extension(user): Extension<User>,
     Path((id, name)): Path<(String, String)>,
 ) -> Result<impl IntoResponse, ApiError> {
-    if !user.has_permission("servers.files") && !user.has_permission("servers.manage") {
-        return Err(ApiError::forbidden("missing permission"));
-    }
+    check_server_perm(&user, &id, "mods.manage")?;
     let srv = store.get(&id)?;
     let kind = mods_folder_for_type(&srv.server_type);
     let dir = store.server_dir(&id).join(kind);
@@ -755,4 +1098,224 @@ pub async fn handle_delete_mod(
         }
     }
     Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+// --- Discord Notifications ---
+
+#[derive(Debug, Clone, Default, serde::Serialize, Deserialize)]
+struct StoredDiscordConfig {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    webhook_url: String,
+    #[serde(default)]
+    events: Vec<String>,
+}
+
+fn load_discord_config(db: &std::sync::Mutex<rusqlite::Connection>) -> StoredDiscordConfig {
+    let raw = with_db(db, |conn| {
+        let mut stmt =
+            conn.prepare("SELECT value FROM kv_settings WHERE key = 'discord_notifications'")?;
+        let mut rows = stmt.query([])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(row.get::<_, String>(0)?))
+        } else {
+            Ok(None)
+        }
+    })
+    .ok()
+    .flatten();
+    raw.and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub async fn handle_get_discord_settings(
+    State(store): State<ServerStore>,
+    Extension(user): Extension<User>,
+) -> Result<impl IntoResponse, ApiError> {
+    if !user.has_permission("settings.manage") {
+        return Err(ApiError::forbidden("missing permission settings.manage"));
+    }
+    let cfg = load_discord_config(&store.db);
+    Ok(Json(serde_json::json!({
+        "enabled": cfg.enabled,
+        "configured": !cfg.webhook_url.is_empty(),
+        "events": cfg.events,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct PutDiscordReq {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub webhook_url: Option<String>,
+    #[serde(default)]
+    pub events: Vec<String>,
+}
+
+pub async fn handle_put_discord_settings(
+    State(store): State<ServerStore>,
+    Extension(user): Extension<User>,
+    Json(req): Json<PutDiscordReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    if !user.has_permission("settings.manage") {
+        return Err(ApiError::forbidden("missing permission settings.manage"));
+    }
+    let mut cfg = load_discord_config(&store.db);
+    if let Some(url) = req.webhook_url {
+        let trimmed = url.trim().to_string();
+        if !trimmed.is_empty() && !trimmed.starts_with("https://") {
+            return Err(ApiError::bad_request(
+                "Discord webhook URL must start with https://",
+            ));
+        }
+        cfg.webhook_url = trimmed;
+    }
+    cfg.enabled = req.enabled && !cfg.webhook_url.is_empty();
+    cfg.events = req.events;
+    let encoded = serde_json::to_string(&cfg).unwrap_or_default();
+    with_db(&store.db, |conn| {
+        conn.execute(
+            "INSERT INTO kv_settings (key, value) VALUES ('discord_notifications', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [&encoded],
+        )?;
+        Ok(())
+    })?;
+    Ok(Json(serde_json::json!({
+        "enabled": cfg.enabled,
+        "configured": !cfg.webhook_url.is_empty(),
+        "events": cfg.events,
+    })))
+}
+
+#[derive(Default, Deserialize)]
+pub struct TestDiscordReq {
+    #[serde(default)]
+    pub webhook_url: Option<String>,
+}
+
+pub async fn handle_test_discord_webhook(
+    State(store): State<ServerStore>,
+    Extension(user): Extension<User>,
+    body: Option<Json<TestDiscordReq>>,
+) -> Result<impl IntoResponse, ApiError> {
+    if !user.has_permission("settings.manage") {
+        return Err(ApiError::forbidden("missing permission settings.manage"));
+    }
+    let cfg = load_discord_config(&store.db);
+    let url = body
+        .and_then(|b| b.0.webhook_url)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(cfg.webhook_url);
+    if url.is_empty() {
+        return Err(ApiError::bad_request("Discord webhook URL is not configured"));
+    }
+    if !url.starts_with("https://") {
+        return Err(ApiError::bad_request("Discord webhook URL must use https://"));
+    }
+    let resp = store
+        .http
+        .post(&url)
+        .header("User-Agent", "mcm/0.1.0")
+        .json(&serde_json::json!({
+            "content": "Test notification from Minecraft Container Manager (MCM)."
+        }))
+        .send()
+        .await
+        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "webhook_failed", e.to_string()))?;
+    if !resp.status().is_success() {
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "webhook_failed",
+            format!("Discord webhook returned HTTP {}", resp.status()),
+        ));
+    }
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "message": "Test notification sent to Discord.",
+    })))
+}
+
+// --- Update Checker & Panel Updates ---
+
+fn load_updates_enabled(db: &std::sync::Mutex<rusqlite::Connection>) -> bool {
+    with_db(db, |conn| {
+        let mut stmt =
+            conn.prepare("SELECT value FROM kv_settings WHERE key = 'update_checker_enabled'")?;
+        let mut rows = stmt.query([])?;
+        if let Some(row) = rows.next()? {
+            Ok(row.get::<_, String>(0)? == "true")
+        } else {
+            Ok(false)
+        }
+    })
+    .unwrap_or(false)
+}
+
+pub async fn handle_get_updates(State(store): State<ServerStore>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "enabled": load_updates_enabled(&store.db),
+        "running": false,
+        "timezone": "UTC",
+        "servers": {},
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct PutUpdatesSettingsReq {
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+pub async fn handle_put_updates_settings(
+    State(store): State<ServerStore>,
+    Extension(user): Extension<User>,
+    Json(req): Json<PutUpdatesSettingsReq>,
+) -> Result<impl IntoResponse, ApiError> {
+    if !user.has_permission("updates.manage") {
+        return Err(ApiError::forbidden("missing permission updates.manage"));
+    }
+    let val = if req.enabled { "true" } else { "false" };
+    with_db(&store.db, |conn| {
+        conn.execute(
+            "INSERT INTO kv_settings (key, value) VALUES ('update_checker_enabled', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [val],
+        )?;
+        Ok(())
+    })?;
+    Ok(Json(serde_json::json!({
+        "enabled": req.enabled,
+        "running": false,
+        "timezone": "UTC",
+        "servers": {},
+    })))
+}
+
+pub async fn handle_check_updates() -> impl IntoResponse {
+    Json(serde_json::json!({
+        "accepted": true,
+        "available": false,
+        "current_version": buildinfo::VERSION,
+        "latest_version": buildinfo::VERSION,
+    }))
+}
+
+pub async fn handle_panel_update_status() -> impl IntoResponse {
+    let info = buildinfo::current();
+    Json(serde_json::json!({
+        "build": {
+            "commit": info.commit,
+            "built_at": info.built_at,
+            "dirty": info.dirty,
+        },
+        "supported": false,
+        "reason": "Panel updates are managed via Docker or Podman.",
+        "latest_commit": info.commit,
+        "checked_at": chrono::Utc::now().to_rfc3339(),
+        "available": false,
+    }))
 }

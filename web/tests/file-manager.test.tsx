@@ -1,5 +1,5 @@
 import { adminUser, renderWithAdmin as render, renderWithUser } from '../src/test/auth';
-import { fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api, ApiError, FileConflictError } from '../src/api/client';
@@ -523,5 +523,196 @@ describe('FileManager save conflicts', () => {
     const moveInput = within(moveDialog).getByRole('textbox');
     await user.type(moveInput, 'moved_dir{Enter}');
     await waitFor(() => expect(moveMulti).toHaveBeenCalledWith(server.id, ['config.yml'], 'moved_dir'));
+  });
+});
+
+describe('FileManager download as zip', () => {
+  beforeEach(() => {
+    vi.mocked(api.listFiles).mockResolvedValue({ path: '', entries: selectionEntries });
+    if (!URL.createObjectURL) {
+      Object.defineProperty(URL, 'createObjectURL', { value: vi.fn(() => 'blob:mock'), configurable: true, writable: true });
+    }
+    if (!URL.revokeObjectURL) {
+      Object.defineProperty(URL, 'revokeObjectURL', { value: vi.fn(), configurable: true, writable: true });
+    }
+  });
+
+  it('downloads a single file as zip for read-only users and hides it for existing .zip files', async () => {
+    vi.mocked(api.listFiles).mockResolvedValue({
+      path: '',
+      entries: [entry, { ...entry, name: 'world-backup.zip' }],
+    });
+    const downloadZip = vi.spyOn(api, 'downloadFilesAsZip').mockResolvedValue({
+      blob: new Blob(['PK'], { type: 'application/zip' }),
+      filename: 'config.yml.zip',
+    });
+    const createUrl = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:file-zip');
+    const revokeUrl = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+    const user = userEvent.setup();
+    renderWithUser(<FileManager server={server} />, { ...adminUser, role: 'viewer', permissions: ['files.read'] });
+
+    await user.pointer({ target: await screen.findByRole('button', { name: 'config.yml' }), keys: '[MouseRight]' });
+    const fileMenu = await screen.findByRole('menu', { name: 'Actions for config.yml' });
+    const zipItem = within(fileMenu).getByRole('menuitem', { name: 'Download as zip' });
+    expect(zipItem).not.toHaveAttribute('aria-disabled');
+    expect(within(fileMenu).getByRole('menuitem', { name: 'Archive as zip' })).toHaveAttribute('aria-disabled', 'true');
+    await user.click(zipItem);
+
+    await waitFor(() => expect(downloadZip).toHaveBeenCalledWith(server.id, ['config.yml']));
+    expect(createUrl).toHaveBeenCalledTimes(1);
+    expect(clickSpy).toHaveBeenCalledTimes(1);
+    // Revocation is deferred so browsers can finish reading the blob URL.
+    expect(revokeUrl).not.toHaveBeenCalled();
+
+    await user.pointer({ target: screen.getByRole('button', { name: 'world-backup.zip' }), keys: '[MouseRight]' });
+    const archiveMenu = await screen.findByRole('menu', { name: 'Actions for world-backup.zip' });
+    expect(within(archiveMenu).queryByRole('menuitem', { name: 'Download as zip' })).not.toBeInTheDocument();
+  });
+
+  it('downloads a folder as zip from its row button and context menu', async () => {
+    const downloadZip = vi.spyOn(api, 'downloadFilesAsZip').mockResolvedValue({
+      blob: new Blob(['PK'], { type: 'application/zip' }),
+      filename: 'plugins.zip',
+    });
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:dir-zip');
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+    const user = userEvent.setup();
+    render(<FileManager server={server} />);
+    await screen.findByRole('button', { name: 'plugins' });
+
+    const folderRow = screen.getByLabelText('plugins', { selector: 'div' });
+    await user.click(within(folderRow).getByRole('button', { name: 'Download as zip' }));
+    await waitFor(() => expect(downloadZip).toHaveBeenCalledWith(server.id, ['plugins']));
+
+    await user.pointer({ target: screen.getByRole('button', { name: 'plugins' }), keys: '[MouseRight]' });
+    const menu = await screen.findByRole('menu', { name: 'Actions for plugins' });
+    await user.click(within(menu).getByRole('menuitem', { name: 'Download as zip' }));
+    await waitFor(() => expect(downloadZip).toHaveBeenCalledTimes(2));
+  });
+
+  it('downloads selected items or the current folder as zip from the toolbar and menus', async () => {
+    const downloadZip = vi.spyOn(api, 'downloadFilesAsZip').mockResolvedValue({
+      blob: new Blob(['PK'], { type: 'application/zip' }),
+      filename: 'server-files.zip',
+    });
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:multi-zip');
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+    const user = userEvent.setup();
+    renderWithUser(<FileManager server={{ ...server, name: 'survival' }} />, {
+      ...adminUser,
+      role: 'viewer',
+      permissions: ['servers.view', 'files.read'],
+    });
+    const first = await screen.findByRole('button', { name: 'config.yml' });
+
+    // No selection -> downloads full server root
+    await user.click(screen.getByRole('button', { name: 'Download zip' }));
+    await waitFor(() => expect(downloadZip).toHaveBeenLastCalledWith(server.id, ['']));
+
+    // Multi-selection -> toolbar button switches to Download zip (2)
+    fireEvent.click(first, { ctrlKey: true });
+    fireEvent.click(screen.getByRole('button', { name: 'plugins' }), { ctrlKey: true });
+    await user.click(screen.getByRole('button', { name: 'Download zip (2)' }));
+    await waitFor(() => expect(downloadZip).toHaveBeenLastCalledWith(server.id, ['config.yml', 'plugins']));
+
+    // Multi-selection context menu
+    await user.pointer({ target: first, keys: '[MouseRight]' });
+    const menu = await screen.findByRole('menu', { name: 'Actions for 2 selected items' });
+    await user.click(within(menu).getByRole('menuitem', { name: 'Download as zip (2)' }));
+    await waitFor(() => expect(downloadZip).toHaveBeenCalledTimes(3));
+  });
+
+  it('disables current-folder zip download when empty and displays errors on failure', async () => {
+    vi.mocked(api.listFiles).mockResolvedValueOnce({ path: '', entries: [] });
+    const user = userEvent.setup();
+    const { unmount } = render(<FileManager server={server} />);
+    await screen.findByText('Empty folder');
+    expect(screen.getByRole('button', { name: 'Download zip' })).toBeDisabled();
+    unmount();
+
+    vi.mocked(api.listFiles).mockResolvedValue({ path: '', entries: [entry] });
+    vi.spyOn(api, 'downloadFilesAsZip').mockRejectedValue(new ApiError(404, 'file or folder not found: config.yml'));
+    render(<FileManager server={server} />);
+    await screen.findByRole('button', { name: 'config.yml' });
+    await user.click(screen.getByRole('button', { name: 'Download zip' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('file or folder not found: config.yml');
+  });
+
+  it('shows preparing and live download progress when downloading a single file', async () => {
+    let resolveDownload!: (blob: Blob) => void;
+    let progressCb: ((loaded: number, total: number) => void) | undefined;
+    const downloadSpy = vi.spyOn(api, 'downloadFile').mockImplementation((_id, _path, onProgress) => {
+      progressCb = onProgress;
+      return new Promise<Blob>((resolve) => {
+        resolveDownload = resolve;
+      });
+    });
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:single-file');
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+    const user = userEvent.setup();
+    render(<FileManager server={server} />);
+    await screen.findByRole('button', { name: 'config.yml' });
+
+    const fileRow = screen.getByLabelText('config.yml', { selector: 'div' });
+    await user.click(within(fileRow).getByRole('button', { name: 'Download' }));
+
+    expect(downloadSpy).toHaveBeenCalledWith(server.id, 'config.yml', expect.any(Function));
+    expect(screen.getByText('Preparing download...')).toBeInTheDocument();
+
+    act(() => {
+      progressCb?.(500, 1000);
+    });
+    await waitFor(() => {
+      expect(screen.getByText('Downloading config.yml...')).toBeInTheDocument();
+      expect(screen.getByText('50%')).toBeInTheDocument();
+    });
+
+    await act(async () => {
+      resolveDownload(new Blob(['pvp: true'], { type: 'text/yaml' }));
+    });
+    await waitFor(() => {
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByText('Download started')).toBeInTheDocument();
+    });
+  });
+
+  it('parses RFC 5987 and quoted Content-Disposition filenames and rejects demo mode in api.downloadFilesAsZip', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      void init;
+      if (String(input) === '/api/auth/csrf') {
+        return new Response(JSON.stringify({ csrf_token: 'tok-1' }), { status: 200 });
+      }
+      return new Response(new Blob(['PK'], { type: 'application/zip' }), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/zip',
+          'Content-Disposition': "attachment; filename=\"__.zip\"; filename*=UTF-8''%E4%B8%96%E7%95%8C.zip",
+        },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const res = await api.downloadFilesAsZip('server-1', ['世界']);
+      expect(res.filename).toBe('世界.zip');
+      const postCall = fetchMock.mock.calls.find(([u]) => String(u).includes('/files/download-zip'));
+      expect(postCall).toBeTruthy();
+      expect((postCall?.[1] as RequestInit | undefined)?.method).toBe('POST');
+      const headers = new Headers((postCall?.[1] as RequestInit | undefined)?.headers);
+      expect(headers.get('X-CSRF-Token')).toBe('tok-1');
+
+      window.localStorage.setItem('mcm-mock', 'true');
+      await expect(api.downloadFilesAsZip('server-1', ['config.yml'])).rejects.toThrow('demo mode');
+    } finally {
+      window.localStorage.removeItem('mcm-mock');
+      vi.unstubAllGlobals();
+    }
   });
 });

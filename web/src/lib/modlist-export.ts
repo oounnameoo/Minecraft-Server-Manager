@@ -10,7 +10,7 @@ export function createModListExport(server: ExportServer, list: ModList) {
   const isMods = list.type === 'mods';
   const enabled = list.items.filter((item) => item.enabled).length;
   const lines = [
-    `Minecraft Container Manager — ${isMods ? 'Mod' : 'Plugin'} list`,
+    `Minecraft Server Manager — ${isMods ? 'Mod' : 'Plugin'} list`,
     `Server: ${singleLine(server.name)}`,
     `Minecraft: ${singleLine(server.version) || 'Unknown'}`,
     `Server type: ${server.server_type}`,

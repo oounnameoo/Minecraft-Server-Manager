@@ -1,6 +1,6 @@
 use crate::auth::User;
 use crate::error::ApiError;
-use crate::servers::{ServerStore, check_server_perm};
+use crate::servers::{ServerStore, UpdateServerInput, check_server_perm};
 use axum::{
     Extension, Json,
     extract::{Path, State},
@@ -74,13 +74,50 @@ pub async fn handle_put_properties(
         return Err(ApiError::bad_request("content or properties is required"));
     };
 
+    let parsed_port = out.lines().find_map(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return None;
+        }
+        let (k, v) = trimmed.split_once('=')?;
+        if k.trim() == "server-port" {
+            v.trim().parse::<u16>().ok().filter(|p| *p > 0)
+        } else {
+            None
+        }
+    });
+
+    let port_changed = parsed_port.is_some_and(|p| p != srv.host_port);
+    if let Some(new_port) = parsed_port
+        && new_port != srv.host_port
+    {
+        store.update(
+            &id,
+            UpdateServerInput {
+                host_port: Some(new_port),
+                ..Default::default()
+            },
+        )?;
+    }
+
     tokio::fs::write(&path, out.as_bytes())
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let was_running = store.runtime.is_running(&id).await;
+    if was_running {
+        store.restart(&id).await?;
+    } else if port_changed
+        && let Err(e) = crate::dns::sync_server_dns(&store, &id).await
+    {
+        eprintln!("[dns] sync after properties update failed for {id}: {e}");
+    }
+
     Ok(Json(serde_json::json!({
         "content": out,
         "exists": true,
         "file_name": "server.properties",
         "server_type": srv.server_type,
+        "restarted": was_running,
     })))
 }

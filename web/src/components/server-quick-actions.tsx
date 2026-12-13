@@ -74,10 +74,10 @@ export function ServerQuickActions({ server, onUpdated, onCopy, children }: {
     <div className="flex flex-wrap items-center justify-end gap-2" aria-label={`Actions for ${server.name}`} aria-busy={pending !== null}>
       <Button variant={canStart ? 'default' : 'outline'} size="sm" disabled={!can('servers.power', server.id) || pending !== null || (!canStart && !canStop)}
         aria-label={`${canStart ? 'Start' : 'Stop'} ${server.name}`} onClick={() => void run(canStart ? 'start' : 'stop')}>
-        {pending ? <Loader2 className="animate-spin" /> : canStart ? <Play /> : <Square />}
+        {pending ? <Loader2 className="animate-spin" /> : canStart ? <Play /> : <Square className="text-amber-600 dark:text-amber-400" />}
         {pending ? ({ start: 'Starting…', stop: 'Stopping…', restart: 'Restarting…', kill: 'Killing…' }[pending]) : canStart ? 'Start' : 'Stop'}
       </Button>
-      <Button variant="outline" size="sm" asChild><Link to="/servers/$id" params={{ id: server.id }}>Manage<ArrowRight /></Link></Button>
+      <Button variant="outline" size="sm" asChild><Link to="/servers/$id" params={{ id: server.id }}>Manage</Link></Button>
       <DropdownMenu>
         <DropdownMenuTrigger asChild><Button variant="ghost" size="icon" className="h-9 w-9" aria-label={`More actions for ${server.name}`} disabled={pending !== null}><MoreHorizontal /></Button></DropdownMenuTrigger>
         <DropdownMenuContent align="end">

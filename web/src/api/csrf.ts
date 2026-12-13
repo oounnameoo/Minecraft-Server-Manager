@@ -5,8 +5,13 @@ let csrfPromise: Promise<string> | null = null;
 
 function getCsrfFromCookie(): string | null {
   if (typeof document === 'undefined') return null;
-  const match = document.cookie.match(/(?:^|;\s*)mcm_csrf=([^;]+)/);
-  return match ? decodeURIComponent(match[1]) : null;
+  const isHttps = typeof window !== 'undefined' && window.location?.protocol === 'https:';
+  const names = isHttps ? ['mcm_csrf', 'mcm_csrf_http'] : ['mcm_csrf_http', 'mcm_csrf'];
+  for (const name of names) {
+    const match = document.cookie.match(new RegExp(`(?:^|;\\s*)${name}=([^;]+)`));
+    if (match) return decodeURIComponent(match[1]);
+  }
+  return null;
 }
 
 export async function ensureCsrf(forceRefresh = false): Promise<string> {

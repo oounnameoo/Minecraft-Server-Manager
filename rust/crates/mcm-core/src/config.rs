@@ -37,8 +37,10 @@ pub struct Config {
     pub container_runtime: String,
     pub server_image: String,
     pub http_only: bool,
+    pub tls_redirect: bool,
     pub tls_cert: String,
     pub tls_key: String,
+    pub tls_sans: Vec<String>,
     pub default_cpu_limit: f64,
     pub default_memory_mb: i64,
     pub s3: S3Config,
@@ -80,6 +82,19 @@ impl Config {
                 .as_str(),
             "true" | "1" | "yes"
         );
+        let tls_redirect = matches!(
+            env_or("MCM_TLS_REDIRECT", "true")
+                .to_ascii_lowercase()
+                .as_str(),
+            "true" | "1" | "yes"
+        );
+        let tls_sans: Vec<String> = env::var("MCM_TLS_SANS")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
 
         let default_cpu_limit = match env::var("MCM_DEFAULT_CPU_LIMIT") {
             Ok(v) if !v.trim().is_empty() => v
@@ -107,8 +122,10 @@ impl Config {
             container_runtime,
             server_image: env_or("MCM_SERVER_IMAGE", "eclipse-temurin:21-jre-alpine"),
             http_only,
+            tls_redirect,
             tls_cert: env::var("MCM_TLS_CERT").unwrap_or_default(),
             tls_key: env::var("MCM_TLS_KEY").unwrap_or_default(),
+            tls_sans,
             default_cpu_limit,
             default_memory_mb,
             s3: S3Config {

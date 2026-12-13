@@ -283,7 +283,14 @@ pub async fn handle_player_command(
         return Err(ApiError::bad_request("player name is required"));
     }
     let args = req.args;
-    let cmd = match req.action.trim() {
+    let action = req.action.trim();
+    // `players.manage` must not become a back door to operator rights or the raw console.
+    match action {
+        "op" | "deop" => check_server_perm(&user, &id, "ops.manage")?,
+        "custom" => check_server_perm(&user, &id, "console.write")?,
+        _ => {}
+    }
+    let cmd = match action {
         "kick" => match args
             .reason
             .as_deref()
@@ -343,7 +350,7 @@ pub async fn handle_player_command(
         .runtime
         .send_command(&id, &cmd)
         .await
-        .map_err(|e| ApiError::internal(format!("send command: {e}")))?;
+        .map_err(|e| ApiError::bad_request(format!("send command: {e}")))?;
     Ok(Json(serde_json::json!({
         "ok": true,
         "response": format!("Sent: {cmd}"),

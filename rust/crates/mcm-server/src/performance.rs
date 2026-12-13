@@ -65,7 +65,7 @@ async fn get_collection_mode(store: &ServerStore, server_id: &str) -> String {
                 .map(String::from)
         })
         .filter(|m| matches!(m.as_str(), "off" | "rcon" | "console"))
-        .unwrap_or_else(|| "console".to_string());
+        .unwrap_or_else(|| "off".to_string());
 
     let mut guard = perf_state().write().await;
     guard
@@ -235,26 +235,13 @@ fn parse_metrics_from_logs(lines: &[String]) -> (usize, Option<f64>, Option<f64>
     (online.len(), tps, tick_ms)
 }
 
-pub async fn collect_sample_for_server(store: &ServerStore, server_id: &str, poll_commands: bool) {
+pub async fn collect_sample_for_server(store: &ServerStore, server_id: &str, _poll_commands: bool) {
     let mode = get_collection_mode(store, server_id).await;
     let Ok(srv) = store.get(server_id) else {
         return;
     };
     let running = store.runtime.is_running(server_id).await;
     let dir = store.server_dir(server_id);
-
-    if running && poll_commands && mode == "console" {
-        let (spark_ok, _) = detect_spark(&srv, &dir);
-        let cmd = if spark_ok { "spark tps" } else { "tps" };
-        if store
-            .runtime
-            .send_silent_perf_command(server_id, cmd)
-            .await
-            .is_ok()
-        {
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        }
-    }
 
     let now = Utc::now().to_rfc3339();
     let sample = if running {
@@ -264,7 +251,9 @@ pub async fn collect_sample_for_server(store: &ServerStore, server_id: &str, pol
             let (p, t, m) = parse_metrics_from_logs(&lines);
             (Some(p), t, m)
         } else {
-            (None, None, None)
+            let lines = store.runtime.logs_tail(server_id, &dir, 400).await;
+            let (p, t, m) = parse_metrics_from_logs(&lines);
+            (Some(p), t, m)
         };
         PerformanceSample {
             timestamp: now,

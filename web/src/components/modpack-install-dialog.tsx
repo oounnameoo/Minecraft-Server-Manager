@@ -62,42 +62,51 @@ export function ModpackInstallDialog({
     setDetailText('');
     setStageInfo(null);
 
-    const unsub = api.subscribeTaskEvents(server.id, (p) => {
-      if (p.operation === 'modpack_install') {
-        if (p.stage === 'failed') {
-          setError(p.error || p.message || 'Installation failed');
-        } else if (p.stage === 'completed') {
-          setProgress(100);
-          setStatusText(p.stage_title || 'Installation Complete');
-          setDetailText(p.message || '');
-          setSuccess(true);
-        } else {
-          setProgress(p.percent);
-          setStatusText(p.stage_title || p.stage || 'Installing...');
-          setDetailText(p.message || '');
-          if (p.stage_index && p.stage_total) {
-            setStageInfo({ index: p.stage_index, total: p.stage_total, title: p.stage_title });
-          }
+    const applyTask = (p: import('../api/types').TaskProgress) => {
+      if (p.operation !== 'modpack_install') return;
+      if (p.stage === 'failed') {
+        setError(p.error || p.message || 'Installation failed');
+      } else if (p.stage === 'completed') {
+        setProgress(100);
+        setStatusText(p.stage_title || 'Installation Complete');
+        setDetailText(p.message || '');
+        setSuccess(true);
+      } else {
+        setProgress(p.percent);
+        setStatusText(p.stage_title || p.stage || 'Installing...');
+        setDetailText(p.message || '');
+        if (p.stage_index && p.stage_total) {
+          setStageInfo({ index: p.stage_index, total: p.stage_total, title: p.stage_title });
         }
       }
-    });
+    };
+
+    const unsub = api.subscribeTaskEvents(server.id, applyTask);
+    const pollTimer = window.setInterval(() => {
+      void api.getTaskProgress(server.id).then((res) => {
+        if (res.active && res.progress) applyTask(res.progress);
+      }).catch(() => {});
+    }, 1200);
 
     try {
       if (modpackFile) {
         setStatusText(isUpdate ? 'Uploading modpack update...' : 'Uploading modpack...');
         setStageInfo({ index: 1, total: 4, title: 'Uploading Modpack' });
+        let uploadDone = false;
         await api.installModpackFile(
           server.id,
           modpackFile,
           autoConfigure,
           false,
           (loaded, total) => {
-            if (total > 0) {
-              const pct = Math.round((loaded / total) * 25);
-              setProgress(pct);
-              const mbDone = (loaded / (1024 * 1024)).toFixed(1);
-              const mbTotal = (total / (1024 * 1024)).toFixed(1);
-              setDetailText(`${mbDone} MB / ${mbTotal} MB`);
+            if (uploadDone || total <= 0) return;
+            const pct = Math.min(20, Math.round((loaded / total) * 20));
+            setProgress(pct);
+            const mbDone = (loaded / (1024 * 1024)).toFixed(1);
+            const mbTotal = (total / (1024 * 1024)).toFixed(1);
+            setDetailText(`${mbDone} MB / ${mbTotal} MB`);
+            if (loaded >= total) {
+              uploadDone = true;
             }
           },
         );
@@ -121,6 +130,7 @@ export function ModpackInstallDialog({
       setProgress(null);
     } finally {
       unsub();
+      window.clearInterval(pollTimer);
       setInstalling(false);
     }
   }

@@ -1,11 +1,34 @@
 use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
 use std::path::Path;
+use std::process::Stdio;
 use std::sync::Arc;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-pub type JarProgressFn = Arc<dyn Fn(u64, u64, &str) + Send + Sync>;
+#[derive(Debug, Clone)]
+pub struct JarProgressUpdate {
+    pub stage: String,
+    pub detail: String,
+    pub percent: Option<f64>,
+    pub loaded_bytes: u64,
+    pub total_bytes: u64,
+}
 
+impl JarProgressUpdate {
+    pub fn stage_only(stage: impl Into<String>, detail: impl Into<String>, percent: Option<f64>) -> Self {
+        Self {
+            stage: stage.into(),
+            detail: detail.into(),
+            percent,
+            loaded_bytes: 0,
+            total_bytes: 0,
+        }
+    }
+}
+
+pub type JarProgressFn = Arc<dyn Fn(JarProgressUpdate) + Send + Sync>;
+
+#[allow(dead_code)]
 pub async fn download_server_jar(
     client: &reqwest::Client,
     software: &str,
@@ -13,50 +36,73 @@ pub async fn download_server_jar(
     dest_dir: &Path,
     progress: Option<JarProgressFn>,
 ) -> Result<String> {
+    let (jar_name, _) =
+        download_server_jar_with_build(client, software, version, None, dest_dir, progress).await?;
+    Ok(jar_name)
+}
+
+pub async fn download_server_jar_with_build(
+    client: &reqwest::Client,
+    software: &str,
+    version: &str,
+    build: Option<&str>,
+    dest_dir: &Path,
+    progress: Option<JarProgressFn>,
+) -> Result<(String, String)> {
     let sw = software.trim().to_lowercase();
+    let req_build = build.map(str::trim).filter(|b| !b.is_empty() && *b != "latest");
     if sw == "custom" {
-        return Ok("server.jar".to_string());
+        return Ok(("server.jar".to_string(), req_build.unwrap_or("").to_string()));
     }
 
     std::fs::create_dir_all(dest_dir).context("create server directory")?;
     if sw == "forge" {
-        return install_forge_server(client, version, dest_dir, progress).await;
+        return install_forge_server(client, version, req_build, dest_dir, progress).await;
     }
     if sw == "neoforge" {
-        return install_neoforge_server(client, version, dest_dir, progress).await;
+        return install_neoforge_server(client, version, req_build, dest_dir, progress).await;
     }
     if sw == "quilt" {
-        return install_quilt_server(client, version, dest_dir, progress).await;
+        return install_quilt_server(client, version, req_build, dest_dir, progress).await;
     }
     let jar_name = "server.jar".to_string();
     let dest_path = dest_dir.join(&jar_name);
 
     let stage = format!("Resolving {sw} {version}...");
     if let Some(cb) = &progress {
-        cb(0, 0, &stage);
+        cb(JarProgressUpdate::stage_only(&stage, "", Some(2.0)));
     }
 
-    let url = match sw.as_str() {
-        "paper" | "velocity" | "waterfall" => resolve_papermc_url(client, &sw, version).await?,
-        "purpur" => format!("https://api.purpurmc.org/v2/purpur/{version}/latest/download"),
-        "vanilla" => resolve_vanilla_url(client, version).await?,
-        "fabric" => resolve_fabric_url(client, version).await?,
+    let (url, resolved_build) = match sw.as_str() {
+        "paper" | "velocity" | "waterfall" => {
+            resolve_papermc_url(client, &sw, version, req_build).await?
+        }
+        "purpur" => {
+            let b = req_build.unwrap_or("latest");
+            (
+                format!("https://api.purpurmc.org/v2/purpur/{version}/{b}/download"),
+                req_build.unwrap_or("").to_string(),
+            )
+        }
+        "vanilla" => (resolve_vanilla_url(client, version).await?, version.to_string()),
+        "fabric" => resolve_fabric_url(client, version, req_build).await?,
         other => return Err(anyhow!("unsupported server software: {other}")),
     };
 
     let dl_stage = format!("Downloading {sw} {version}...");
-    download_to_file_with_progress(client, &url, &dest_path, &dl_stage, progress)
+    download_to_file_with_progress(client, &url, &dest_path, &dl_stage, 2.0, 100.0, progress)
         .await
         .with_context(|| format!("download {sw} {version} from {url}"))?;
 
-    Ok(jar_name)
+    Ok((jar_name, resolved_build))
 }
 
 async fn resolve_papermc_url(
     client: &reqwest::Client,
     project: &str,
     version: &str,
-) -> Result<String> {
+    build: Option<&str>,
+) -> Result<(String, String)> {
     let builds_url =
         format!("https://fill.papermc.io/v3/projects/{project}/versions/{version}/builds");
     let val: Value = client
@@ -67,7 +113,29 @@ async fn resolve_papermc_url(
         .error_for_status()?
         .json()
         .await?;
-    extract_papermc_download_url(&val, project, version)
+    if let Some(req_b) = build
+        && let Some(arr) = val.as_array()
+        && let Some(matched) = arr
+            .iter()
+            .find(|b| b.get("id").and_then(|id| id.as_i64()).map(|n| n.to_string()).as_deref() == Some(req_b))
+    {
+        let single = Value::Array(vec![matched.clone()]);
+        let url = extract_papermc_download_url(&single, project, version)?;
+        return Ok((url, req_b.to_string()));
+    }
+    let url = extract_papermc_download_url(&val, project, version)?;
+    let selected_id = val
+        .as_array()
+        .and_then(|arr| {
+            arr.iter()
+                .find(|b| b.get("channel").and_then(|c| c.as_str()) == Some("STABLE"))
+                .or_else(|| arr.first())
+        })
+        .and_then(|b| b.get("id"))
+        .and_then(|id| id.as_i64())
+        .map(|n| n.to_string())
+        .unwrap_or_default();
+    Ok((url, selected_id))
 }
 
 fn extract_papermc_download_url(val: &Value, project: &str, version: &str) -> Result<String> {
@@ -128,20 +196,29 @@ async fn resolve_vanilla_url(client: &reqwest::Client, version: &str) -> Result<
     Ok(server_url.to_string())
 }
 
-async fn resolve_fabric_url(client: &reqwest::Client, version: &str) -> Result<String> {
-    let loaders: Value = client
-        .get("https://meta.fabricmc.net/v2/versions/loader")
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    let loader = loaders
-        .as_array()
-        .and_then(|arr| arr.first())
-        .and_then(|v| v.get("version"))
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow!("no fabric loader version"))?;
+async fn resolve_fabric_url(
+    client: &reqwest::Client,
+    version: &str,
+    build: Option<&str>,
+) -> Result<(String, String)> {
+    let loader = if let Some(b) = build {
+        b.to_string()
+    } else {
+        let loaders: Value = client
+            .get("https://meta.fabricmc.net/v2/versions/loader")
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        loaders
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|v| v.get("version"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("no fabric loader version"))?
+            .to_string()
+    };
 
     let installers: Value = client
         .get("https://meta.fabricmc.net/v2/versions/installer")
@@ -157,8 +234,11 @@ async fn resolve_fabric_url(client: &reqwest::Client, version: &str) -> Result<S
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow!("no fabric installer version"))?;
 
-    Ok(format!(
-        "https://meta.fabricmc.net/v2/versions/loader/{version}/{loader}/{installer}/server/jar"
+    Ok((
+        format!(
+            "https://meta.fabricmc.net/v2/versions/loader/{version}/{loader}/{installer}/server/jar"
+        ),
+        loader,
     ))
 }
 
@@ -474,7 +554,7 @@ pub async fn list_builds(
                 })
                 .collect();
             builds.reverse();
-            builds.truncate(25);
+            builds.truncate(100);
             Ok(builds)
         }
         _ => Ok(vec![JarBuildInfo {
@@ -485,23 +565,126 @@ pub async fn list_builds(
     }
 }
 
-async fn run_java_installer(dest_dir: &Path, installer_name: &str, args: &[&str]) -> Result<()> {
-    let out = tokio::process::Command::new("java")
+async fn run_java_installer(
+    dest_dir: &Path,
+    installer_name: &str,
+    args: &[&str],
+    stage_label: &str,
+    pct_start: f64,
+    pct_end: f64,
+    progress: Option<JarProgressFn>,
+) -> Result<()> {
+    let mut child = tokio::process::Command::new("java")
         .arg("-jar")
         .arg(installer_name)
         .args(args)
         .current_dir(dest_dir)
-        .output()
-        .await
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
         .with_context(|| format!("run java -jar {installer_name}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let stdout = String::from_utf8_lossy(&out.stdout);
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("capture installer stdout"))?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow!("capture installer stderr"))?;
+
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = String::new();
+        let _ = stderr.read_to_string(&mut buf).await;
+        buf
+    });
+
+    if let Some(cb) = &progress {
+        cb(JarProgressUpdate::stage_only(
+            stage_label,
+            "Starting installer...",
+            Some(pct_start),
+        ));
+    }
+
+    let mut stdout_log = Vec::new();
+    let mut lines = BufReader::new(stdout).lines();
+    let mut current_pct = pct_start;
+    let span = (pct_end - pct_start).max(1.0);
+    let mut dl_lines: u32 = 0;
+    let mut proc_lines: u32 = 0;
+
+    while let Some(line) = lines.next_line().await? {
+        let trimmed = line.trim();
+        if stdout_log.len() < 200 {
+            stdout_log.push(trimmed.to_string());
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let target_ratio = if lower.contains("successfully installed") || lower.contains("finished") {
+            0.99
+        } else if lower.contains("building processors")
+            || lower.contains("patching")
+            || lower.contains("remapping")
+            || lower.contains("task:")
+            || lower.contains("processing")
+        {
+            proc_lines = proc_lines.saturating_add(1);
+            (0.68 + (proc_lines.min(25) as f64 / 25.0) * 0.28).min(0.96)
+        } else if lower.contains("extracting") || lower.contains("unpacking") {
+            0.60
+        } else if lower.contains("downloading") || lower.contains("considering library") || lower.contains("validating") {
+            dl_lines = dl_lines.saturating_add(1);
+            (0.08 + (dl_lines.min(60) as f64 / 60.0) * 0.50).min(0.58)
+        } else {
+            ((current_pct - pct_start) / span + 0.005).min(0.95)
+        };
+        let next_pct = (pct_start + target_ratio * span).min(pct_end);
+        if next_pct > current_pct {
+            current_pct = next_pct;
+        }
+        if let Some(cb) = &progress {
+            let detail = if trimmed.chars().count() > 96 {
+                format!("{}...", trimmed.chars().take(93).collect::<String>())
+            } else {
+                trimmed.to_string()
+            };
+            cb(JarProgressUpdate::stage_only(
+                stage_label,
+                detail,
+                Some((current_pct * 10.0).round() / 10.0),
+            ));
+        }
+    }
+
+    let status = child.wait().await?;
+    let stderr_str = stderr_task.await.unwrap_or_default();
+    if !status.success() {
+        let tail = stdout_log
+            .iter()
+            .rev()
+            .take(10)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n");
         return Err(anyhow!(
             "{installer_name} failed ({}): {} {}",
-            out.status,
-            stdout.trim(),
-            stderr.trim()
+            status,
+            tail.trim(),
+            stderr_str.trim()
+        ));
+    }
+    if let Some(cb) = &progress {
+        cb(JarProgressUpdate::stage_only(
+            stage_label,
+            "Installer finished",
+            Some(pct_end),
         ));
     }
     Ok(())
@@ -512,6 +695,8 @@ async fn download_to_file_with_progress(
     url: &str,
     dest: &Path,
     stage: &str,
+    pct_start: f64,
+    pct_end: f64,
     progress: Option<JarProgressFn>,
 ) -> Result<()> {
     let mut resp = client
@@ -528,8 +713,15 @@ async fn download_to_file_with_progress(
         ));
     }
     let total = resp.content_length().unwrap_or(0);
+    let span = (pct_end - pct_start).max(0.0);
     if let Some(cb) = &progress {
-        cb(0, total, stage);
+        cb(JarProgressUpdate {
+            stage: stage.to_string(),
+            detail: String::new(),
+            percent: Some(pct_start),
+            loaded_bytes: 0,
+            total_bytes: total,
+        });
     }
     let mut file = tokio::fs::File::create(dest)
         .await
@@ -539,16 +731,33 @@ async fn download_to_file_with_progress(
     while let Some(chunk) = resp.chunk().await? {
         file.write_all(&chunk).await?;
         loaded += chunk.len() as u64;
-        if loaded - last_report >= 131_072 {
+        if loaded - last_report >= 65_536 {
             last_report = loaded;
             if let Some(cb) = &progress {
-                cb(loaded, total, stage);
+                let pct = if total > 0 {
+                    Some((pct_start + (loaded.min(total) as f64 / total as f64) * span).min(pct_end))
+                } else {
+                    None
+                };
+                cb(JarProgressUpdate {
+                    stage: stage.to_string(),
+                    detail: String::new(),
+                    percent: pct,
+                    loaded_bytes: loaded,
+                    total_bytes: total,
+                });
             }
         }
     }
     file.flush().await?;
     if let Some(cb) = &progress {
-        cb(loaded, total.max(loaded), stage);
+        cb(JarProgressUpdate {
+            stage: stage.to_string(),
+            detail: String::new(),
+            percent: Some(pct_end),
+            loaded_bytes: loaded,
+            total_bytes: total.max(loaded),
+        });
     }
     Ok(())
 }
@@ -556,29 +765,39 @@ async fn download_to_file_with_progress(
 async fn install_forge_server(
     client: &reqwest::Client,
     version: &str,
+    build: Option<&str>,
     dest_dir: &Path,
     progress: Option<JarProgressFn>,
-) -> Result<String> {
+) -> Result<(String, String)> {
     if let Some(cb) = &progress {
-        cb(0, 0, &format!("Resolving Forge {version}..."));
+        cb(JarProgressUpdate::stage_only(
+            format!("Resolving Forge {version}..."),
+            "",
+            Some(2.0),
+        ));
     }
-    let val: Value = client
-        .get("https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json")
-        .header("User-Agent", "mcm/0.1.0")
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    let promos = val
-        .get("promos")
-        .and_then(|p| p.as_object())
-        .ok_or_else(|| anyhow!("invalid forge promotions response"))?;
-    let forge_ver = promos
-        .get(&format!("{version}-recommended"))
-        .or_else(|| promos.get(&format!("{version}-latest")))
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow!("no forge build found for Minecraft {version}"))?;
+    let forge_ver = if let Some(b) = build {
+        b.trim_start_matches(&format!("{version}-")).to_string()
+    } else {
+        let val: Value = client
+            .get("https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json")
+            .header("User-Agent", "mcm/0.1.0")
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let promos = val
+            .get("promos")
+            .and_then(|p| p.as_object())
+            .ok_or_else(|| anyhow!("invalid forge promotions response"))?;
+        promos
+            .get(&format!("{version}-recommended"))
+            .or_else(|| promos.get(&format!("{version}-latest")))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("no forge build found for Minecraft {version}"))?
+            .to_string()
+    };
 
     let url = format!(
         "https://maven.minecraftforge.net/net/minecraftforge/forge/{version}-{forge_ver}/forge-{version}-{forge_ver}-installer.jar"
@@ -589,13 +808,23 @@ async fn install_forge_server(
         &url,
         &installer_path,
         &format!("Downloading Forge {version}-{forge_ver} installer..."),
+        2.0,
+        30.0,
         progress.clone(),
     )
     .await?;
-    if let Some(cb) = &progress {
-        cb(0, 0, "Running Forge server installer...");
-    }
-    run_java_installer(dest_dir, "forge-installer.jar", &["--installServer"]).await?;
+    // Remove previous Forge loader dirs so unix_args.txt always resolves to the installed build
+    let _ = std::fs::remove_dir_all(dest_dir.join("libraries/net/minecraftforge/forge"));
+    run_java_installer(
+        dest_dir,
+        "forge-installer.jar",
+        &["--installServer"],
+        "Running Forge server installer...",
+        30.0,
+        98.0,
+        progress,
+    )
+    .await?;
     let _ = std::fs::remove_file(&installer_path);
     let _ = std::fs::remove_file(dest_dir.join("forge-installer.jar.log"));
 
@@ -609,36 +838,46 @@ async fn install_forge_server(
             break;
         }
     }
-    Ok("server.jar".to_string())
+    Ok(("server.jar".to_string(), forge_ver))
 }
 
 async fn install_neoforge_server(
     client: &reqwest::Client,
     version: &str,
+    build: Option<&str>,
     dest_dir: &Path,
     progress: Option<JarProgressFn>,
-) -> Result<String> {
+) -> Result<(String, String)> {
     if let Some(cb) = &progress {
-        cb(0, 0, &format!("Resolving NeoForge {version}..."));
+        cb(JarProgressUpdate::stage_only(
+            format!("Resolving NeoForge {version}..."),
+            "",
+            Some(2.0),
+        ));
     }
-    let xml = client
-        .get("https://maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml")
-        .header("User-Agent", "mcm/0.1.0")
-        .send()
-        .await?
-        .error_for_status()?
-        .text()
-        .await?;
-    let prefix = mc_to_neoforge_prefix(version);
-    let matching: Vec<String> = extract_xml_versions(&xml)
-        .into_iter()
-        .filter(|v| v.starts_with(&prefix))
-        .collect();
-    let nf_ver = matching
-        .iter()
-        .rfind(|v| !v.contains("-beta"))
-        .or_else(|| matching.last())
-        .ok_or_else(|| anyhow!("no neoforge build found for Minecraft {version}"))?;
+    let nf_ver = if let Some(b) = build {
+        b.to_string()
+    } else {
+        let xml = client
+            .get("https://maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml")
+            .header("User-Agent", "mcm/0.1.0")
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+        let prefix = mc_to_neoforge_prefix(version);
+        let matching: Vec<String> = extract_xml_versions(&xml)
+            .into_iter()
+            .filter(|v| v.starts_with(&prefix))
+            .collect();
+        matching
+            .iter()
+            .rfind(|v| !v.contains("-beta"))
+            .or_else(|| matching.last())
+            .ok_or_else(|| anyhow!("no neoforge build found for Minecraft {version}"))?
+            .clone()
+    };
 
     let url = format!(
         "https://maven.neoforged.net/releases/net/neoforged/neoforge/{nf_ver}/neoforge-{nf_ver}-installer.jar"
@@ -649,26 +888,41 @@ async fn install_neoforge_server(
         &url,
         &installer_path,
         &format!("Downloading NeoForge {nf_ver} installer..."),
+        2.0,
+        30.0,
         progress.clone(),
     )
     .await?;
-    if let Some(cb) = &progress {
-        cb(0, 0, "Running NeoForge server installer...");
-    }
-    run_java_installer(dest_dir, "neoforge-installer.jar", &["--installServer"]).await?;
+    // Remove previous NeoForge loader dirs so unix_args.txt always resolves to the installed build
+    let _ = std::fs::remove_dir_all(dest_dir.join("libraries/net/neoforged/neoforge"));
+    run_java_installer(
+        dest_dir,
+        "neoforge-installer.jar",
+        &["--installServer"],
+        "Running NeoForge server installer...",
+        30.0,
+        98.0,
+        progress,
+    )
+    .await?;
     let _ = std::fs::remove_file(&installer_path);
     let _ = std::fs::remove_file(dest_dir.join("neoforge-installer.jar.log"));
-    Ok("server.jar".to_string())
+    Ok(("server.jar".to_string(), nf_ver))
 }
 
 async fn install_quilt_server(
     client: &reqwest::Client,
     version: &str,
+    build: Option<&str>,
     dest_dir: &Path,
     progress: Option<JarProgressFn>,
-) -> Result<String> {
+) -> Result<(String, String)> {
     if let Some(cb) = &progress {
-        cb(0, 0, &format!("Resolving Quilt {version}..."));
+        cb(JarProgressUpdate::stage_only(
+            format!("Resolving Quilt {version}..."),
+            "",
+            Some(2.0),
+        ));
     }
     let installers: Value = client
         .get("https://meta.quiltmc.org/v3/versions/installer")
@@ -690,22 +944,25 @@ async fn install_quilt_server(
         url,
         &installer_path,
         "Downloading Quilt installer...",
+        2.0,
+        30.0,
         progress.clone(),
     )
     .await?;
-    if let Some(cb) = &progress {
-        cb(0, 0, "Running Quilt server installer...");
+    let mut args = vec!["install", "server", version];
+    if let Some(b) = build {
+        args.push(b);
     }
+    args.push("--download-server");
+    args.push("--install-dir=.");
     run_java_installer(
         dest_dir,
         "quilt-installer.jar",
-        &[
-            "install",
-            "server",
-            version,
-            "--download-server",
-            "--install-dir=.",
-        ],
+        &args,
+        "Running Quilt server installer...",
+        30.0,
+        98.0,
+        progress,
     )
     .await?;
     let _ = std::fs::remove_file(&installer_path);
@@ -713,7 +970,7 @@ async fn install_quilt_server(
     if launch_jar.is_file() {
         let _ = std::fs::rename(&launch_jar, dest_dir.join("server.jar"));
     }
-    Ok("server.jar".to_string())
+    Ok(("server.jar".to_string(), build.unwrap_or("").to_string()))
 }
 
 fn extract_xml_versions(xml: &str) -> Vec<String> {

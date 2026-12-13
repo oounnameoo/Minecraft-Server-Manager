@@ -43,6 +43,7 @@ struct RunningProcess {
     log_tx: broadcast::Sender<String>,
     net_rx_baseline: u64,
     net_tx_baseline: u64,
+    last_cpu_sample: Arc<Mutex<Option<(u64, std::time::Instant)>>>,
 }
 
 #[derive(Clone)]
@@ -66,20 +67,37 @@ impl NativeRuntime {
         text.lines().next().map(|s| s.trim().to_string())
     }
 
+    pub fn java_bin_candidates(java_version: i64, arch: &str) -> Vec<String> {
+        if java_version <= 0 {
+            return Vec::new();
+        }
+        let arch_suffixes: &[&str] = match arch {
+            "x86_64" | "amd64" => &["amd64", "x86_64", "arm64", "aarch64"],
+            "aarch64" | "arm64" => &["arm64", "aarch64", "amd64", "x86_64"],
+            _ => &["amd64", "x86_64", "arm64", "aarch64"],
+        };
+        let mut candidates = Vec::with_capacity(arch_suffixes.len() * 3 + 3);
+        for suffix in arch_suffixes {
+            candidates.push(format!(
+                "/usr/lib/jvm/java-{java_version}-openjdk-{suffix}/bin/java"
+            ));
+            candidates.push(format!(
+                "/usr/lib/jvm/temurin-{java_version}-jre-{suffix}/bin/java"
+            ));
+            candidates.push(format!(
+                "/usr/lib/jvm/temurin-{java_version}-jdk-{suffix}/bin/java"
+            ));
+        }
+        candidates.push(format!("/usr/lib/jvm/java-{java_version}-openjdk/bin/java"));
+        candidates.push(format!("/usr/lib/jvm/temurin-{java_version}-jre/bin/java"));
+        candidates.push(format!("/usr/lib/jvm/temurin-{java_version}-jdk/bin/java"));
+        candidates
+    }
+
     pub fn resolve_java_bin(java_version: i64) -> String {
-        if java_version > 0 {
-            let candidates = [
-                format!("/usr/lib/jvm/java-{java_version}-openjdk-amd64/bin/java"),
-                format!("/usr/lib/jvm/java-{java_version}-openjdk-arm64/bin/java"),
-                format!("/usr/lib/jvm/java-{java_version}-openjdk/bin/java"),
-                format!("/usr/lib/jvm/temurin-{java_version}-jre-amd64/bin/java"),
-                format!("/usr/lib/jvm/temurin-{java_version}-jre-arm64/bin/java"),
-                format!("/usr/lib/jvm/temurin-{java_version}-jre/bin/java"),
-            ];
-            for c in candidates {
-                if Path::new(&c).exists() {
-                    return c;
-                }
+        for c in Self::java_bin_candidates(java_version, std::env::consts::ARCH) {
+            if Path::new(&c).exists() {
+                return c;
             }
         }
         "java".to_string()
@@ -113,10 +131,9 @@ impl NativeRuntime {
             let _ = std::fs::write(&eula_path, "eula=true\n");
         }
 
-        // Ensure server.properties has the configured port if missing
-        let props_path = opts.server_dir.join("server.properties");
-        if !props_path.exists() && opts.host_port > 0 {
-            let _ = std::fs::write(&props_path, format!("server-port={}\n", opts.host_port));
+        // Keep server.properties port synced with the configured host_port
+        if opts.host_port > 0 {
+            sync_server_properties_port(&opts.server_dir, opts.host_port);
         }
 
         let mut cmd = if !opts.start_command.trim().is_empty() {
@@ -125,8 +142,9 @@ impl NativeRuntime {
             c
         } else {
             let java_bin = Self::resolve_java_bin(opts.java_version);
+            let xms_mb = opts.ram_mb.clamp(128, 512);
             let mut c = Command::new(java_bin);
-            c.arg(format!("-Xms{}M", opts.ram_mb))
+            c.arg(format!("-Xms{}M", xms_mb))
                 .arg(format!("-Xmx{}M", opts.ram_mb))
                 .arg("-XX:+UseG1GC")
                 .arg("-XX:+ParallelRefProcEnabled")
@@ -203,6 +221,7 @@ impl NativeRuntime {
                 log_tx,
                 net_rx_baseline,
                 net_tx_baseline,
+                last_cpu_sample: Arc::new(Mutex::new(None)),
             },
         );
 
@@ -210,20 +229,25 @@ impl NativeRuntime {
         let procs_ref = self.processes.clone();
         let db_ref = self.db.clone();
         let sid = opts.server_id;
+        let watched_pid = pid;
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 let exited = {
                     let mut map = procs_ref.lock().await;
-                    if let Some(p) = map.get_mut(&sid) {
-                        matches!(p.child.try_wait(), Ok(Some(_)) | Err(_))
-                    } else {
-                        true
+                    match map.get_mut(&sid) {
+                        Some(p) if p.pid == watched_pid => {
+                            if matches!(p.child.try_wait(), Ok(Some(_)) | Err(_)) {
+                                map.remove(&sid);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        _ => return,
                     }
                 };
                 if exited {
-                    let mut map = procs_ref.lock().await;
-                    map.remove(&sid);
                     if let Ok(conn) = db_ref.lock() {
                         let now = chrono::Utc::now().to_rfc3339();
                         let _ = conn.execute(
@@ -246,6 +270,7 @@ impl NativeRuntime {
     /// Send an automated performance poll command (`spark tps` / `tps`) and
     /// suppress its output from the user-facing console for a short window,
     /// while still capturing it in `perf_logs` for metrics parsing.
+    #[allow(dead_code)]
     pub async fn send_silent_perf_command(&self, server_id: &str, command: &str) -> Result<()> {
         self.write_stdin(server_id, command, true).await
     }
@@ -268,7 +293,12 @@ impl NativeRuntime {
             .stdin
             .as_mut()
             .ok_or_else(|| anyhow!("server stdin closed"))?;
-        let line = format!("{}\n", command.trim_end_matches(['\r', '\n']));
+        let command = command.trim_end_matches(['\r', '\n']);
+        // An embedded line break would smuggle a second command into stdin.
+        if command.contains(['\r', '\n']) {
+            return Err(anyhow!("command must be a single line"));
+        }
+        let line = format!("{command}\n");
         stdin
             .write_all(line.as_bytes())
             .await
@@ -344,11 +374,16 @@ impl NativeRuntime {
     }
 
     pub async fn stats(&self, server_id: &str, ram_mb: i64) -> ProcessStats {
-        let (pid, base_rx, base_tx) = {
+        let (pid, base_rx, base_tx, last_cpu_sample) = {
             let procs = self.processes.lock().await;
             match procs.get(server_id) {
-                Some(p) => (p.pid, p.net_rx_baseline, p.net_tx_baseline),
-                None => (None, 0, 0),
+                Some(p) => (
+                    p.pid,
+                    p.net_rx_baseline,
+                    p.net_tx_baseline,
+                    Some(p.last_cpu_sample.clone()),
+                ),
+                None => (None, 0, 0, None),
             }
         };
         let mut mem_used_mb = 0.0;
@@ -356,25 +391,27 @@ impl NativeRuntime {
         let mut network_rx_bytes = 0;
         let mut network_tx_bytes = 0;
         if let Some(pid) = pid {
-            if let Ok(status) = tokio::fs::read_to_string(format!("/proc/{pid}/status")).await {
-                for line in status.lines() {
-                    if let Some(rest) = line.strip_prefix("VmRSS:")
-                        && let Some(kb_str) = rest.split_whitespace().next()
-                        && let Ok(kb) = kb_str.parse::<f64>()
-                    {
-                        mem_used_mb = kb / 1024.0;
+            let (rss_mb, total_ticks) = tokio::task::spawn_blocking(move || {
+                read_process_tree_stats(pid)
+            })
+            .await
+            .unwrap_or((0.0, 0));
+            mem_used_mb = rss_mb;
+
+            if let Some(sample_lock) = last_cpu_sample {
+                let now = std::time::Instant::now();
+                let mut guard = sample_lock.lock().unwrap();
+                if let Some((prev_ticks, prev_time)) = *guard {
+                    let elapsed = now.duration_since(prev_time).as_secs_f64();
+                    if elapsed > 0.05 {
+                        let delta_ticks = total_ticks.saturating_sub(prev_ticks) as f64;
+                        let clk_tck = linux_clk_tck();
+                        cpu_percent = ((delta_ticks / clk_tck) / elapsed) * 100.0;
                     }
                 }
+                *guard = Some((total_ticks, now));
             }
-            if let Ok(out) = Command::new("ps")
-                .args(["-o", "%cpu=", "-p", &pid.to_string()])
-                .output()
-                .await
-                && out.status.success()
-                && let Ok(val) = String::from_utf8_lossy(&out.stdout).trim().parse::<f64>()
-            {
-                cpu_percent = val;
-            }
+
             let (rx, tx) = read_proc_net_dev(&format!("/proc/{pid}/net/dev")).await;
             network_rx_bytes = rx.saturating_sub(base_rx);
             network_tx_bytes = tx.saturating_sub(base_tx);
@@ -389,6 +426,88 @@ impl NativeRuntime {
             network_tx_bytes,
         }
     }
+}
+
+fn linux_clk_tck() -> f64 {
+    static CLK: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *CLK.get_or_init(|| {
+        std::process::Command::new("getconf")
+            .arg("CLK_TCK")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<f64>().ok())
+            .filter(|v| *v > 0.0)
+            .unwrap_or(100.0)
+    })
+}
+
+/// Parses `(ppid, utime + stime)` from a `/proc/<pid>/stat` line.
+fn parse_proc_stat(content: &str) -> Option<(u32, u64)> {
+    let rparen = content.rfind(')')?;
+    let after = content.get(rparen + 2..)?;
+    let mut fields = after.split_whitespace();
+    let _state = fields.next()?;
+    let ppid: u32 = fields.next()?.parse().ok()?;
+    // After state(0), ppid(1): pgrp(2), session(3), tty_nr(4), tpgid(5),
+    // flags(6), minflt(7), cminflt(8), majflt(9), cmajflt(10), utime(11), stime(12)
+    let utime: u64 = fields.nth(9)?.parse().ok()?;
+    let stime: u64 = fields.next()?.parse().ok()?;
+    Some((ppid, utime.saturating_add(stime)))
+}
+
+fn read_proc_vmrss_kb(pid: u32) -> f64 {
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return 0.0;
+    };
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:")
+            && let Some(kb_str) = rest.split_whitespace().next()
+            && let Ok(kb) = kb_str.parse::<f64>()
+        {
+            return kb;
+        }
+    }
+    0.0
+}
+
+fn read_process_tree_stats(root_pid: u32) -> (f64, u64) {
+    let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut ticks_map: HashMap<u32, u64> = HashMap::new();
+
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            if let Ok(stat) = std::fs::read_to_string(entry.path().join("stat"))
+                && let Some((ppid, ticks)) = parse_proc_stat(&stat)
+            {
+                children_map.entry(ppid).or_default().push(pid);
+                ticks_map.insert(pid, ticks);
+            }
+        }
+    }
+
+    let mut stack = vec![root_pid];
+    let mut visited = std::collections::HashSet::new();
+    let mut total_rss_kb = 0.0;
+    let mut total_ticks = 0u64;
+
+    while let Some(pid) = stack.pop() {
+        if !visited.insert(pid) {
+            continue;
+        }
+        total_rss_kb += read_proc_vmrss_kb(pid);
+        if let Some(&t) = ticks_map.get(&pid) {
+            total_ticks = total_ticks.saturating_add(t);
+        }
+        if let Some(kids) = children_map.get(&pid) {
+            stack.extend(kids.iter().copied());
+        }
+    }
+
+    (total_rss_kb / 1024.0, total_ticks)
 }
 
 pub(crate) async fn read_proc_net_dev(path: &str) -> (u64, u64) {
@@ -460,7 +579,7 @@ fn push_log(
     let _ = tx.send(line);
 }
 
-fn find_unix_args(server_dir: &Path) -> Option<String> {
+pub fn find_unix_args(server_dir: &Path) -> Option<String> {
     let lib_dir = server_dir.join("libraries");
     if !lib_dir.is_dir() {
         return None;
@@ -481,6 +600,51 @@ fn find_unix_args(server_dir: &Path) -> Option<String> {
         }
     }
     None
+}
+
+pub fn sync_server_properties_port(server_dir: &Path, port: u16) {
+    if port == 0 {
+        return;
+    }
+    let _ = std::fs::create_dir_all(server_dir);
+    let props_path = server_dir.join("server.properties");
+    if !props_path.exists() {
+        let _ = std::fs::write(&props_path, format!("server-port={port}\n"));
+        return;
+    }
+    let Ok(content) = std::fs::read_to_string(&props_path) else {
+        return;
+    };
+    let mut found_server_port = false;
+    let mut out_lines: Vec<String> = Vec::new();
+    for raw_line in content.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if !trimmed.is_empty()
+            && !trimmed.starts_with('#')
+            && let Some((k, _)) = trimmed.split_once('=')
+        {
+            match k.trim() {
+                "server-port" => {
+                    out_lines.push(format!("server-port={port}"));
+                    found_server_port = true;
+                    continue;
+                }
+                "query.port" => {
+                    out_lines.push(format!("query.port={port}"));
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out_lines.push(line.to_string());
+    }
+    if !found_server_port {
+        out_lines.push(format!("server-port={port}"));
+    }
+    let mut updated = out_lines.join("\n");
+    updated.push('\n');
+    let _ = std::fs::write(&props_path, updated);
 }
 
 #[cfg(test)]
@@ -554,5 +718,69 @@ Inter-|   Receive                                                |  Transmit
         let (rx, tx) = read_proc_net_dev(path.to_str().unwrap()).await;
         assert_eq!(rx, 2000);
         assert_eq!(tx, 3200);
+    }
+
+    #[test]
+    fn parse_proc_stat_handles_parens_and_spaces_in_comm() {
+        let sample = "200 (java (mc)) S 1 200 200 0 -1 4194304 100 0 2 0 450 120 0 0 20 0 42 0 1234";
+        let (ppid, ticks) = parse_proc_stat(sample).unwrap();
+        assert_eq!(ppid, 1);
+        assert_eq!(ticks, 570);
+    }
+
+    #[test]
+    fn sync_server_properties_port_updates_existing_and_creates_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let props = dir.path().join("server.properties");
+
+        // Creates file when missing
+        sync_server_properties_port(dir.path(), 25566);
+        assert_eq!(std::fs::read_to_string(&props).unwrap(), "server-port=25566\n");
+
+        // Updates existing server-port and query.port while preserving comments and other keys
+        std::fs::write(
+            &props,
+            "#Minecraft server properties\nmotd=Hello\nserver-port=25565\nquery.port=25565\npvp=true\n",
+        )
+        .unwrap();
+        sync_server_properties_port(dir.path(), 25570);
+        let updated = std::fs::read_to_string(&props).unwrap();
+        assert!(updated.contains("#Minecraft server properties\n"));
+        assert!(updated.contains("motd=Hello\n"));
+        assert!(updated.contains("server-port=25570\n"));
+        assert!(updated.contains("query.port=25570\n"));
+        assert!(updated.contains("pvp=true\n"));
+        assert!(!updated.contains("25565"));
+
+        // Appends server-port when missing from an existing file
+        std::fs::write(&props, "motd=NoPort\n").unwrap();
+        sync_server_properties_port(dir.path(), 25571);
+        assert_eq!(
+            std::fs::read_to_string(&props).unwrap(),
+            "motd=NoPort\nserver-port=25571\n"
+        );
+    }
+
+    #[test]
+    fn java_bin_candidates_prioritize_host_architecture() {
+        let x64 = NativeRuntime::java_bin_candidates(21, "x86_64");
+        assert_eq!(x64[0], "/usr/lib/jvm/java-21-openjdk-amd64/bin/java");
+        assert_eq!(x64[1], "/usr/lib/jvm/temurin-21-jre-amd64/bin/java");
+        assert_eq!(x64[2], "/usr/lib/jvm/temurin-21-jdk-amd64/bin/java");
+        assert!(
+            x64.iter().position(|p| p.contains("-amd64")).unwrap()
+                < x64.iter().position(|p| p.contains("-arm64")).unwrap()
+        );
+
+        let arm = NativeRuntime::java_bin_candidates(21, "aarch64");
+        assert_eq!(arm[0], "/usr/lib/jvm/java-21-openjdk-arm64/bin/java");
+        assert_eq!(arm[1], "/usr/lib/jvm/temurin-21-jre-arm64/bin/java");
+        assert_eq!(arm[2], "/usr/lib/jvm/temurin-21-jdk-arm64/bin/java");
+        assert!(
+            arm.iter().position(|p| p.contains("-arm64")).unwrap()
+                < arm.iter().position(|p| p.contains("-amd64")).unwrap()
+        );
+
+        assert!(NativeRuntime::java_bin_candidates(0, "aarch64").is_empty());
     }
 }

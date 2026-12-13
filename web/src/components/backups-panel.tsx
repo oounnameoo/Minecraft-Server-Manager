@@ -122,7 +122,7 @@ export function BackupsPanel({ server }: { server: Server }) {
           void load();
         }
       }).catch(() => {});
-    }, 5000);
+    }, 1200);
     return () => { cancelled = true; clearInterval(timer); };
   }, [busy, server.id, load]);
 
@@ -145,7 +145,7 @@ export function BackupsPanel({ server }: { server: Server }) {
       server_id: server.id,
       operation: 'backup',
       stage: 'scanning',
-      percent: 5,
+      percent: 0,
       message: 'Starting backup process...',
     });
 
@@ -178,8 +178,8 @@ export function BackupsPanel({ server }: { server: Server }) {
       id: backupId,
       server_id: server.id,
       operation: 'restore',
-      stage: 'downloading',
-      percent: 5,
+      stage: 'extracting',
+      percent: 0,
       message: 'Initiating world restoration...',
     });
 

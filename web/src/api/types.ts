@@ -89,12 +89,23 @@ export interface Me extends Partial<UserAccess> {
   id: string;
   email: string;
   totp_enabled?: boolean;
+  passwordless_totp?: boolean;
   created_at?: string;
 }
 
-export interface PasskeyMeta {
-  id: string;
-  name: string;
+export interface PanelLinkStatus {
+  linked: boolean;
+  panel: string;
+  peer_panel: string;
+  peer_name: string;
+  peer_url: string;
+}
+
+export interface SsoTicketResponse {
+  token: string;
+  redirect_url: string;
+  peer_name: string;
+  expires_in: number;
 }
 
 export interface User extends Partial<UserAccess> {
@@ -118,7 +129,7 @@ export interface ServerStatus {
 }
 
 export interface HostCapacity {
-  runtime: 'docker' | 'podman' | '';
+  runtime: 'native' | 'docker' | 'podman' | '';
   cpu_cores: number;
   memory_total_bytes: number;
   usage: {

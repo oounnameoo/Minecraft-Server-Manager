@@ -191,7 +191,7 @@ export function handleMockRequest<T>(path: string, init: RequestInit = {}): T | 
 
   if (path === '/api/system/capacity') {
     return {
-      runtime: 'docker', cpu_cores: 8, memory_total_bytes: 32 * 1024 ** 3,
+      runtime: 'native', cpu_cores: 8, memory_total_bytes: 32 * 1024 ** 3,
       usage: { cpu_percent: 14.8, memory_bytes: 3.2 * 1024 ** 3, net_rx_bytes: 12582912, net_tx_bytes: 34603008, active_servers: 1 },
       disk: { path: '/data', total_bytes: 500 * 1024 ** 3, used_bytes: 180 * 1024 ** 3, available_bytes: 310 * 1024 ** 3 },
     } as T;
@@ -327,7 +327,6 @@ export function handleMockRequest<T>(path: string, init: RequestInit = {}): T | 
   }
 
   if (path === '/api/auth/totp' && (!init.method || init.method === 'GET')) return { totp_enabled: false } as T;
-  if (path === '/api/passkey' && (!init.method || init.method === 'GET')) return [] as T;
 
   if (path === '/api/auth/me') {
     return { id: 'admin-1', email: 'admin@mcm.panel', role: 'administrator', permissions: demoPermissionCatalog.roles[0].permissions, all_servers: true, server_ids: [], disabled: false } as T;

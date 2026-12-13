@@ -8,13 +8,15 @@ import {
   type ReactNode,
 } from 'react';
 import { api, ApiError } from '../api/client';
-import type { Me } from '../api/types';
+import type { Me, PanelLinkStatus } from '../api/types';
 
 export type AuthStatus = 'loading' | 'onboarding' | 'unauthenticated' | 'authenticated';
 
 interface AuthContextValue {
   status: AuthStatus;
   user: Me | null;
+  linkStatus?: PanelLinkStatus | null;
+  ssoError?: string | null;
   refresh: () => Promise<void>;
   logout: () => Promise<void>;
   setAuthenticated: (user: Me) => void;
@@ -25,14 +27,44 @@ export const AuthContext = createContext<AuthContextValue | null>(null);
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [status, setStatus] = useState<AuthStatus>('loading');
   const [user, setUser] = useState<Me | null>(null);
+  const [linkStatus, setLinkStatus] = useState<PanelLinkStatus | null>(null);
+  const [ssoError, setSsoError] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
+    const linkPromise = api.linkStatus().catch(() => null);
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search);
+      const ssoToken = params.get('sso');
+      if (ssoToken) {
+        params.delete('sso');
+        const qs = params.toString();
+        const nextUrl = `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`;
+        window.history.replaceState({}, '', nextUrl);
+        try {
+          const [me, link] = await Promise.all([api.exchangeSsoToken(ssoToken), linkPromise]);
+          setLinkStatus(link);
+          setUser(me);
+          setSsoError(null);
+          setStatus('authenticated');
+          return;
+        } catch (err) {
+          setSsoError(
+            err instanceof ApiError
+              ? err.detail
+              : 'Single sign-on link was invalid or expired. Please sign in again.',
+          );
+        }
+      }
+    }
+
     try {
-      const me = await api.me();
+      const [me, link] = await Promise.all([api.me(), linkPromise]);
+      setLinkStatus(link);
       setUser(me);
       setStatus('authenticated');
       return;
     } catch {
+      setLinkStatus(await linkPromise);
       setUser(null);
     }
 
@@ -79,12 +111,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const setAuthenticated = useCallback((me: Me) => {
     setUser(me);
+    setSsoError(null);
     setStatus('authenticated');
   }, []);
 
   const value = useMemo(
-    () => ({ status, user, refresh, logout, setAuthenticated }),
-    [status, user, refresh, logout, setAuthenticated],
+    () => ({ status, user, linkStatus, ssoError, refresh, logout, setAuthenticated }),
+    [status, user, linkStatus, ssoError, refresh, logout, setAuthenticated],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
@@ -102,7 +135,7 @@ export function can(user: Me | null | undefined, permission: string, serverId?: 
   const has = (value: string) => user.role === 'administrator' || !!user.permissions?.includes(value);
   if (!has(permission)) return false;
   if (serverId && (!has('servers.view') || !(user.role === 'administrator' || user.all_servers || user.server_ids?.includes(serverId)))) return false;
-  if (permission === 'servers.copy' && (!has('servers.create') || !has('files.read') || !user.all_servers)) return false;
+  if (permission === 'servers.copy' && (!has('servers.create') || !has('files.read') || !(user.role === 'administrator' || user.all_servers))) return false;
   return true;
 }
 

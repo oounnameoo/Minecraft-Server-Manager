@@ -37,9 +37,9 @@ export function SettingsTabs<T extends string>({ id, label, tabs, activeTab, onT
           tabIndex={activeTab === tab ? 0 : -1}
           onClick={() => onTabChange(tab)}
           onKeyDown={(event) => moveFocus(event, index)}
-          className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium transition-colors ${activeTab === tab ? 'border-primary text-primary' : 'border-transparent text-muted-foreground hover:text-foreground'}`}
+          className="inline-flex shrink-0 items-center gap-2 text-sm font-medium"
         >
-          <Icon className="h-4 w-4" aria-hidden="true" />
+          <Icon className={`h-4 w-4 ${activeTab === tab ? 'text-primary' : 'opacity-80'}`} aria-hidden="true" />
           {title}
         </button>
       ))}

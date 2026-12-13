@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { createFileRoute } from '@tanstack/react-router';
-import { KeyRound, Palette, Plus, ShieldCheck, Trash2 } from 'lucide-react';
+import { ArrowRightLeft, Check, Copy, Link2, Palette, ShieldCheck } from 'lucide-react';
 import { api, ApiError } from '../api/client';
-import type { PasskeyMeta } from '../api/types';
 import { AppShell } from '../components/app-shell';
 import { RequireAuth } from '../components/require-auth';
 import { SettingsTabs } from '../components/settings-tabs';
@@ -13,7 +12,6 @@ import { Button } from '../components/ui/button';
 import { Input } from '../components/ui/input';
 import { Label } from '../components/ui/label';
 import { Select } from '../components/ui/select';
-import { useModal } from '../components/ui/modal';
 import type { ThemeMode } from '../store/theme';
 
 const tabs = [
@@ -31,9 +29,10 @@ export const Route = createFileRoute('/user-settings')({
 });
 
 function UserSettingsRoute() {
-  const { user, refresh } = useAuth();
+  const { user, linkStatus, refresh } = useAuth();
   const { tab } = Route.useSearch();
   const navigate = Route.useNavigate();
+  const [switching, setSwitching] = useState(false);
 
   return (
     <RequireAuth>
@@ -53,10 +52,49 @@ function UserSettingsRoute() {
         />
         <div id="user-settings-panel" role="tabpanel" aria-labelledby={`user-settings-tab-${tab}`} tabIndex={0}>
           {tab === 'account' ? (
-            <div className="grid max-w-5xl items-start gap-6 xl:grid-cols-2 [&>*:first-child]:row-span-2">
-              <ProfileCard email={user?.email ?? ''} userId={user?.id ?? ''} onSaved={() => void refresh()} />
-              <TOTPCard />
-              <PasskeyCard />
+            <div className="space-y-6">
+              {linkStatus?.linked && (
+                <div className="flex max-w-5xl flex-wrap items-center justify-between gap-3 rounded-xl border border-primary/35 bg-primary/8 p-4">
+                  <div className="flex items-start gap-3">
+                    <Link2 className="mt-0.5 h-5 w-5 shrink-0 text-primary" />
+                    <div>
+                      <p className="text-sm font-semibold text-foreground">
+                        Linked two-way with {linkStatus.peer_name}
+                      </p>
+                      <p className="mt-0.5 text-xs text-muted-foreground">
+                        Profile, password, and 2FA changes made in either panel sync automatically across both.
+                      </p>
+                    </div>
+                  </div>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={switching}
+                    onClick={async () => {
+                      setSwitching(true);
+                      try {
+                        const ticket = await api.createSsoTicket();
+                        if (ticket.redirect_url) {
+                          window.location.assign(ticket.redirect_url);
+                        } else if (linkStatus.peer_url) {
+                          window.location.assign(
+                            `${linkStatus.peer_url}/?sso=${encodeURIComponent(ticket.token)}`,
+                          );
+                        }
+                      } finally {
+                        setSwitching(false);
+                      }
+                    }}
+                  >
+                    <ArrowRightLeft className="h-3.5 w-3.5" />
+                    {switching ? 'Switching...' : `Switch to ${linkStatus.peer_name}`}
+                  </Button>
+                </div>
+              )}
+              <div className="grid max-w-5xl items-start gap-6 xl:grid-cols-2">
+                <ProfileCard email={user?.email ?? ''} userId={user?.id ?? ''} onSaved={() => void refresh()} />
+                <TOTPCard />
+              </div>
             </div>
           ) : (
             <div className="max-w-3xl"><AppearanceCard /></div>
@@ -167,11 +205,15 @@ function ProfileCard({ email, userId, onSaved }: { email: string; userId: string
 }
 
 function TOTPCard() {
+  const { refresh } = useAuth();
   const [enabled, setEnabled] = useState(false);
+  const [passwordlessTotp, setPasswordlessTotp] = useState(false);
   const [loading, setLoading] = useState(true);
   const [enrolling, setEnrolling] = useState(false);
   const [secret, setSecret] = useState('');
   const [qrUri, setQrUri] = useState('');
+  const [qrSvg, setQrSvg] = useState('');
+  const [copiedSecret, setCopiedSecret] = useState(false);
   const [confirmCode, setConfirmCode] = useState('');
   const [disableCode, setDisableCode] = useState('');
   const [busy, setBusy] = useState(false);
@@ -182,9 +224,11 @@ function TOTPCard() {
     try {
       const status = await api.totpStatus();
       setEnabled(status.totp_enabled);
+      setPasswordlessTotp(Boolean(status.passwordless_totp));
       if (!status.totp_enabled) {
         setSecret('');
         setQrUri('');
+        setQrSvg('');
         setConfirmCode('');
       }
       setError(null);
@@ -207,6 +251,7 @@ function TOTPCard() {
       const res = await api.totpEnroll();
       setSecret(res.secret);
       setQrUri(res.qr_uri);
+      setQrSvg(res.qr_svg ?? '');
       setEnrolling(true);
     } catch (e) {
       setError(errorMessage(e));
@@ -220,13 +265,17 @@ function TOTPCard() {
     setError(null);
     setSaved(null);
     try {
-      await api.totpConfirm(confirmCode);
+      const res = await api.totpConfirm(confirmCode);
+      const pwless = res.passwordless_totp ?? true;
       setEnrolling(false);
       setConfirmCode('');
       setSecret('');
       setQrUri('');
+      setQrSvg('');
       setEnabled(true);
-      setSaved('Two-factor authentication enabled.');
+      setPasswordlessTotp(pwless);
+      setSaved('Two-factor authentication and passwordless 2FA sign-in enabled.');
+      void refresh();
     } catch (e) {
       setError(errorMessage(e));
     } finally {
@@ -242,7 +291,29 @@ function TOTPCard() {
       await api.totpDisable(disableCode);
       setDisableCode('');
       setEnabled(false);
+      setPasswordlessTotp(false);
       setSaved('Two-factor authentication disabled.');
+      void refresh();
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function togglePasswordless(nextEnabled: boolean) {
+    setBusy(true);
+    setError(null);
+    setSaved(null);
+    try {
+      const res = await api.totpSetPasswordless(nextEnabled);
+      setPasswordlessTotp(res.passwordless_totp);
+      setSaved(
+        res.passwordless_totp
+          ? 'Passwordless 2FA sign-in enabled.'
+          : 'Passwordless 2FA sign-in turned off (password required on sign-in).',
+      );
+      void refresh();
     } catch (e) {
       setError(errorMessage(e));
     } finally {
@@ -279,10 +350,51 @@ function TOTPCard() {
         {saved && <p className="text-sm text-emerald-600">{saved}</p>}
 
         {enabled && !enrolling ? (
-          <div className="space-y-3">
-            <p className="text-sm text-emerald-600">Two-factor authentication is enabled.</p>
-            <div className="space-y-1.5">
-              <Label htmlFor="totp-disable-code">Current 6-digit code</Label>
+          <div className="space-y-4">
+            <div className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-xs font-semibold text-emerald-600 dark:text-emerald-400">
+              <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+              <span>2FA Enabled</span>
+            </div>
+
+            <div className="flex items-center justify-between gap-4 rounded-md border border-border bg-muted/30 p-3.5">
+              <div className="min-w-0">
+                <p className="text-sm font-medium">Passwordless Sign-In (2FA Code)</p>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  Allow signing in with email + 6-digit code without typing a password.
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={passwordlessTotp}
+                aria-label="Passwordless Sign-In (2FA Code)"
+                disabled={busy}
+                onClick={() => void togglePasswordless(!passwordlessTotp)}
+                className="inline-flex shrink-0 items-center gap-2 cursor-pointer disabled:opacity-50"
+              >
+                <span
+                  className={`text-[11px] font-semibold uppercase ${
+                    passwordlessTotp ? 'text-primary' : 'text-muted-foreground'
+                  }`}
+                >
+                  {passwordlessTotp ? 'On' : 'Off'}
+                </span>
+                <span
+                  className={`relative inline-flex h-5 w-9 items-center rounded-full border transition-colors ${
+                    passwordlessTotp ? 'border-primary bg-primary' : 'border-border bg-card'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-sm transition-transform ${
+                      passwordlessTotp ? 'translate-x-4' : 'translate-x-0.5'
+                    }`}
+                  />
+                </span>
+              </button>
+            </div>
+
+            <div className="space-y-1.5 border-t border-border pt-3">
+              <Label htmlFor="totp-disable-code">Current 6-digit code to disable 2FA</Label>
               <Input
                 id="totp-disable-code"
                 inputMode="numeric"
@@ -298,11 +410,43 @@ function TOTPCard() {
           </div>
         ) : enrolling ? (
           <div className="space-y-4">
-            <div className="rounded-md border p-3">
-              <p className="text-sm font-medium">Scan or enter this recovery secret in your authenticator app.</p>
-              <p className="mt-2 font-mono text-sm break-all">{secret}</p>
-              <p className="mt-3 text-xs text-muted-foreground">Setup URI (manual entry):</p>
-              <p className="font-mono text-xs break-all text-muted-foreground">{qrUri}</p>
+            <div className="rounded-md border p-4 space-y-3">
+              <p className="text-sm font-medium">Scan this QR code or enter the recovery secret in your authenticator app.</p>
+              {qrSvg && (
+                <div className="flex justify-center py-1">
+                  <div className="rounded-xl border bg-white p-3 shadow-xs">
+                    <img
+                      src={`data:image/svg+xml;utf8,${encodeURIComponent(qrSvg)}`}
+                      alt="Authenticator QR Code"
+                      width={192}
+                      height={192}
+                      className="block h-48 w-48"
+                    />
+                  </div>
+                </div>
+              )}
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-muted-foreground">Secret Key</span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 px-2 text-xs"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(secret);
+                    setCopiedSecret(true);
+                    window.setTimeout(() => setCopiedSecret(false), 1800);
+                  }}
+                >
+                  {copiedSecret ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                  {copiedSecret ? 'Copied' : 'Copy'}
+                </Button>
+              </div>
+              <p className="font-mono text-sm font-semibold break-all">{secret}</p>
+              <details className="text-xs text-muted-foreground">
+                <summary className="cursor-pointer select-none">Manual Setup URI</summary>
+                <p className="mt-1.5 font-mono text-xs break-all text-muted-foreground">{qrUri}</p>
+              </details>
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="totp-confirm-code">Enter the 6-digit code from your app</Label>
@@ -342,123 +486,5 @@ function TOTPCard() {
         )}
       </CardContent>
     </Card>
-  );
-}
-
-function PasskeyCard() {
-  const [passkeys, setPasskeys] = useState<PasskeyMeta[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [saved, setSaved] = useState<string | null>(null);
-  const { confirm, dialog } = useModal();
-
-  const reload = useCallback(async () => {
-    try {
-      const list = await api.passkeyList();
-      setPasskeys(list);
-      setError(null);
-    } catch (e) {
-      setError(errorMessage(e));
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void reload();
-  }, [reload]);
-
-  async function register() {
-    setBusy(true);
-    setError(null);
-    setSaved(null);
-    try {
-      const begin = await api.passkeyRegisterBegin();
-      if (!navigator.credentials || typeof navigator.credentials.create !== 'function') {
-        setError('This browser does not support passkeys.');
-        return;
-      }
-      const credential = (await navigator.credentials.create({
-        publicKey: begin.options as PublicKeyCredentialCreationOptions,
-      })) as PublicKeyCredential | null;
-      if (!credential) {
-        setError('Passkey registration was cancelled.');
-        return;
-      }
-      await api.passkeyRegisterFinish(begin.registration_id, credential.toJSON());
-      setSaved('Passkey added.');
-      await reload();
-    } catch (e) {
-      setError(errorMessage(e));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function remove(p: PasskeyMeta) {
-    if (!(await confirm(`Delete passkey ${p.name || p.id}?`, { title: 'Delete passkey', confirmLabel: 'Delete', destructive: true }))) return;
-    setBusy(true);
-    setError(null);
-    setSaved(null);
-    try {
-      await api.passkeyDelete(p.id);
-      setSaved('Passkey removed.');
-      await reload();
-    } catch (e) {
-      setError(errorMessage(e));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <>
-      {dialog}
-      <Card>
-      <CardHeader className="pb-3">
-        <CardTitle className="text-base flex items-center gap-2">
-          <KeyRound className="h-4 w-4" />
-          Passkeys
-        </CardTitle>
-        <CardDescription>Sign in quickly with a passkey on this device.</CardDescription>
-      </CardHeader>
-      <CardContent className="space-y-4">
-        {error && <p className="text-sm text-destructive">{error}</p>}
-        {saved && <p className="text-sm text-emerald-600">{saved}</p>}
-
-        {loading ? (
-          <p className="text-sm text-muted-foreground">Loading…</p>
-        ) : passkeys.length === 0 ? (
-          <p className="text-sm text-muted-foreground">No passkeys registered.</p>
-        ) : (
-          <div className="space-y-2">
-            {passkeys.map((p) => (
-              <div key={p.id} className="flex items-center justify-between gap-3 rounded-md border p-2">
-                <div className="min-w-0">
-                  <p className="truncate text-sm font-medium">{p.name || 'Passkey'}</p>
-                  <p className="truncate font-mono text-xs text-muted-foreground">{p.id}</p>
-                </div>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  aria-label={`Delete passkey ${p.name || p.id}`}
-                  onClick={() => void remove(p)}
-                  disabled={busy}
-                >
-                  <Trash2 className="h-4 w-4" />
-                </Button>
-              </div>
-            ))}
-          </div>
-        )}
-
-        <Button type="button" onClick={() => void register()} disabled={busy}>
-          <Plus className="h-4 w-4" />
-          {busy ? 'Working…' : 'Add passkey'}
-        </Button>
-      </CardContent>
-      </Card>
-    </>
   );
 }

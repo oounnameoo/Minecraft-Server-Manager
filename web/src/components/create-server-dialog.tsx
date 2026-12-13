@@ -590,12 +590,44 @@ export function CreateServerDialog({
     }, 350);
 
     let createdServerId: string | null = null;
+    let modpackUnsub: (() => void) | null = null;
+    let modpackPollTimer: number | null = null;
     try {
       const srv = await api.createServer(input);
       createdServerId = srv.id;
       onCreated();
 
       if (currentCreateMode === 'search-modpack' && currentSelectedPack) {
+        polling = false;
+        window.clearInterval(pollTimer);
+        setCreateStageInfo({ index: 1, total: 4, title: 'Starting modpack installation...' });
+        setCreateStageDetail('');
+        setCreateProgress(0);
+        setCreateProgressStats(null);
+
+        const applyModpackTask = (p: import('../api/types').TaskProgress) => {
+          if (p.operation !== 'modpack_install') return;
+          setCreateStageInfo({
+            index: p.stage_index ?? 1,
+            total: p.stage_total ?? 4,
+            title: p.stage_title || p.stage || 'Installing modpack...',
+          });
+          setCreateStageDetail(p.message || '');
+          setCreateProgress(p.percent);
+          if (p.bytes_total && p.bytes_total > 0) {
+            setCreateProgressStats({ loaded: p.bytes_done ?? 0, total: p.bytes_total });
+          } else {
+            setCreateProgressStats(null);
+          }
+        };
+
+        modpackUnsub = api.subscribeTaskEvents(srv.id, applyModpackTask);
+        modpackPollTimer = window.setInterval(() => {
+          void api.getTaskProgress(srv.id).then((res) => {
+            if (res.active && res.progress) applyModpackTask(res.progress);
+          }).catch(() => {});
+        }, 1200);
+
         await api.installModpackRemote(srv.id, {
           source: currentSelectedPack.source,
           url: currentSelectedPack.downloadUrl,
@@ -607,7 +639,47 @@ export function CreateServerDialog({
         });
         onCreated();
       } else if (currentCreateMode === 'modpack' && currentModpackFile) {
-        await api.installModpackFile(srv.id, currentModpackFile, true, true);
+        polling = false;
+        window.clearInterval(pollTimer);
+        setCreateStageInfo({ index: 1, total: 4, title: 'Uploading modpack archive...' });
+        setCreateStageDetail('');
+        setCreateProgress(0);
+        setCreateProgressStats(null);
+
+        let uploadComplete = false;
+        const applyModpackTask = (p: import('../api/types').TaskProgress) => {
+          if (p.operation !== 'modpack_install') return;
+          setCreateStageInfo({
+            index: p.stage_index ?? 1,
+            total: p.stage_total ?? 4,
+            title: p.stage_title || p.stage || 'Installing modpack...',
+          });
+          setCreateStageDetail(p.message || '');
+          setCreateProgress(p.percent);
+          if (p.bytes_total && p.bytes_total > 0) {
+            setCreateProgressStats({ loaded: p.bytes_done ?? 0, total: p.bytes_total });
+          } else {
+            setCreateProgressStats(null);
+          }
+        };
+
+        modpackUnsub = api.subscribeTaskEvents(srv.id, applyModpackTask);
+        modpackPollTimer = window.setInterval(() => {
+          void api.getTaskProgress(srv.id).then((res) => {
+            if (res.active && res.progress) applyModpackTask(res.progress);
+          }).catch(() => {});
+        }, 1200);
+
+        await api.installModpackFile(srv.id, currentModpackFile, true, true, (loaded, total) => {
+          if (uploadComplete || total <= 0) return;
+          const pct = Math.min(20, Math.round((loaded / total) * 20));
+          setCreateProgress(pct);
+          setCreateProgressStats({ loaded, total });
+          if (loaded >= total) {
+            uploadComplete = true;
+            setCreateStageInfo({ index: 1, total: 4, title: 'Extracting & installing modpack...' });
+          }
+        });
         onCreated();
       }
 
@@ -632,6 +704,8 @@ export function CreateServerDialog({
     } finally {
       polling = false;
       window.clearInterval(pollTimer);
+      modpackUnsub?.();
+      if (modpackPollTimer !== null) window.clearInterval(modpackPollTimer);
       setBusy(false);
       setCreateProgress(null);
       setCreateProgressStats(null);

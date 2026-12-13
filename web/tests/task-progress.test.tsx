@@ -150,5 +150,23 @@ describe('Task Progress Display', () => {
     expect(screen.getByText('Compressing Files')).toBeInTheDocument();
     expect(screen.getByText('62%')).toBeInTheDocument();
     expect(screen.getByText(/world\/level\.dat/)).toBeInTheDocument();
+
+    // Simulate unzip and download_zip task events as well
+    await act(async () => {
+      subscriberCallback?.({
+        server_id: 'srv-test-1',
+        operation: 'unzip',
+        stage: 'extracting',
+        stage_title: 'Extracting world.zip',
+        percent: 78,
+        message: 'world/region/r.0.0.mca',
+        bytes_done: 78000000,
+        bytes_total: 100000000,
+      });
+    });
+
+    expect(screen.getByText('Extracting world.zip')).toBeInTheDocument();
+    expect(screen.getByText('78%')).toBeInTheDocument();
+    expect(screen.getByText(/world\/region\/r\.0\.0\.mca/)).toBeInTheDocument();
   });
 });

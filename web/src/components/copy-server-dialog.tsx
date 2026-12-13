@@ -19,11 +19,12 @@ import {
   X,
 } from 'lucide-react';
 import { api, ApiError } from '../api/client';
-import type { CopyServerInput, Server } from '../api/types';
+import type { CopyServerInput, Server, TaskProgress } from '../api/types';
 import { Badge } from './ui/badge';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Label } from './ui/label';
+import { ProgressBar } from './ui/progress';
 import { Switch } from './ui/switch';
 
 interface CopyServerDialogProps {
@@ -57,6 +58,7 @@ export function CopyServerDialog({ server, open, onClose, onCopied }: CopyServer
     Record<number, { serverName: string; description: string }>
   >({});
   const [busy, setBusy] = useState(false);
+  const [copyProgress, setCopyProgress] = useState<TaskProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   // Reset or initialize on open
@@ -76,6 +78,7 @@ export function CopyServerDialog({ server, open, onClose, onCopied }: CopyServer
       setShowAdvanced(false);
       setError(null);
       setBusy(false);
+      setCopyProgress(null);
 
       // Fetch available ports and used ports across all servers and docker containers
       Promise.all([api.listServers(), api.availablePorts()])
@@ -193,6 +196,27 @@ export function CopyServerDialog({ server, open, onClose, onCopied }: CopyServer
 
     setBusy(true);
     setError(null);
+    setCopyProgress({
+      server_id: server.id,
+      operation: 'server_copy',
+      stage: 'scanning',
+      stage_title: `Copying to ${trimmedName}`,
+      percent: 0,
+      message: 'Scanning server files...',
+    });
+
+    const unsub = api.subscribeTaskEvents(server.id, (task) => {
+      if (task.operation === 'server_copy') {
+        setCopyProgress(task);
+      }
+    });
+    const pollTimer = window.setInterval(() => {
+      void api.getTaskProgress(server.id).then((res) => {
+        if (res.active && res.progress?.operation === 'server_copy') {
+          setCopyProgress(res.progress);
+        }
+      }).catch(() => {});
+    }, 1000);
 
     try {
       const newServer = await api.copyServer(server.id, payload);
@@ -207,7 +231,10 @@ export function CopyServerDialog({ server, open, onClose, onCopied }: CopyServer
         setError('An unexpected error occurred while copying the server.');
       }
     } finally {
+      unsub();
+      window.clearInterval(pollTimer);
       setBusy(false);
+      setCopyProgress(null);
     }
   }
 
@@ -232,7 +259,7 @@ export function CopyServerDialog({ server, open, onClose, onCopied }: CopyServer
         aria-labelledby="copy-dialog-title"
       >
         {/* Header */}
-        <div className="sticky top-0 z-10 flex items-center justify-between border-b bg-card/95 px-6 py-4 backdrop-blur-md">
+        <div className="sticky top-0 z-10 flex items-center justify-between border-b bg-card px-6 py-4">
           <div className="flex items-center gap-2.5">
             <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-primary/10 text-primary">
               <Copy className="h-5 w-5" />
@@ -597,6 +624,28 @@ export function CopyServerDialog({ server, open, onClose, onCopied }: CopyServer
               </div>
             )}
           </div>
+
+          {/* Live Copy Progress */}
+          {busy && (
+            <div className="rounded-xl border border-primary/25 bg-accent/60 p-3.5">
+              <ProgressBar
+                value={copyProgress ? copyProgress.percent : null}
+                showPercent={copyProgress !== null}
+                label={
+                  <span className="flex items-center gap-2 font-medium">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-primary shrink-0" />
+                    <span>{copyProgress?.stage_title || 'Copying server files...'}</span>
+                  </span>
+                }
+                subtext={
+                  copyProgress?.bytes_total && copyProgress.bytes_total > 0
+                    ? `${((copyProgress.bytes_done ?? 0) / (1024 * 1024)).toFixed(1)} MB / ${(copyProgress.bytes_total / (1024 * 1024)).toFixed(1)} MB${copyProgress.message ? ` • ${copyProgress.message}` : ''}`
+                    : copyProgress?.message || undefined
+                }
+                size="md"
+              />
+            </div>
+          )}
 
           {/* Error Notice */}
           {error && (

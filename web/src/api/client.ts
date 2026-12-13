@@ -1,7 +1,7 @@
 import type { UserAccess, PermissionCatalog } from './types';
 import { getArtifactHashes } from './artifact-hashes';
 import { handleMockRequest, isMock } from './demo-transport';
-import { ensureCsrf, safeMethods } from './csrf';
+import { authenticatedFetch, ensureCsrf, safeMethods } from './csrf';
 import { announceUpdateDiscovery } from '../lib/update-discovery';
 import { observePanelBuild } from '../lib/panel-build';
 import type {
@@ -23,7 +23,9 @@ import type {
   PerformanceSettings,
   SparkReport,
   HostCapacity,
+  PanelLinkStatus,
   ServerStatus,
+  SsoTicketResponse,
   ServerType,
   JavaRelease,
   BackupRecord,
@@ -52,7 +54,6 @@ import type {
   ServerLogContent,
   UnzipResult,
   User,
-  PasskeyMeta,
   DNSRecord,
   DNSStatusResponse,
   ServerDNSResponse,
@@ -118,7 +119,7 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
 
   if (!res.ok) {
     const error = await responseError(res);
-    if (res.status === 403 && (error.code === 'csrf_missing' || error.detail.toLowerCase().includes('csrf'))) {
+    if (res.status === 403 && (error.code?.startsWith('csrf') || error.detail.toLowerCase().includes('csrf'))) {
       const freshToken = await ensureCsrf(true);
       if (freshToken) {
         headers['X-CSRF-Token'] = freshToken;
@@ -179,12 +180,31 @@ export const api = {
   onboarding: (email: string, password: string) =>
     request<Me>('/api/onboarding', { method: 'POST', body: JSON.stringify({ email, password }) }),
 
-  login: (email: string, password: string) =>
-    request<Me>('/api/auth/login', { method: 'POST', body: JSON.stringify({ email, password }) }),
+  loginMethods: (email: string) =>
+    request<{ password: boolean; passwordless_totp: boolean }>('/api/auth/login/methods', {
+      method: 'POST',
+      body: JSON.stringify({ email }),
+    }),
+
+  login: (email: string, password: string, totp_code?: string) =>
+    request<Me>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(totp_code ? { email, password, totp_code } : { email, password }),
+    }),
 
   logout: () => request<void>('/api/auth/logout', { method: 'POST' }),
 
   me: () => request<Me>('/api/auth/me'),
+
+  linkStatus: () => request<PanelLinkStatus>('/api/auth/link'),
+
+  createSsoTicket: () => request<SsoTicketResponse>('/api/auth/sso/ticket', { method: 'POST' }),
+
+  exchangeSsoToken: (token: string) =>
+    request<Me>('/api/auth/sso/exchange', {
+      method: 'POST',
+      body: JSON.stringify({ token }),
+    }),
 
   listServers: () =>
     request<{ servers: Server[] }>('/api/servers').then((res) => res.servers ?? []),
@@ -370,41 +390,31 @@ export const api = {
   deleteUser: (id: string) =>
     request<{ ok: boolean }>(`/api/users/${id}`, { method: 'DELETE' }),
 
-  totpStatus: () => request<{ totp_enabled: boolean }>('/api/auth/totp'),
+  totpStatus: () =>
+    request<{ totp_enabled: boolean; passwordless_totp?: boolean }>('/api/auth/totp'),
 
   totpEnroll: () =>
-    request<{ secret: string; qr_uri: string }>('/api/auth/totp/enroll', {
+    request<{ secret: string; qr_uri: string; qr_svg?: string }>('/api/auth/totp/enroll', {
       method: 'POST',
     }),
 
   totpConfirm: (code: string) =>
-    request<{ totp_enabled: boolean }>('/api/auth/totp/enroll/confirm', {
+    request<{ totp_enabled: boolean; passwordless_totp?: boolean }>('/api/auth/totp/enroll/confirm', {
       method: 'POST',
       body: JSON.stringify({ code }),
     }),
 
   totpDisable: (code: string) =>
-    request<{ totp_enabled: boolean }>('/api/auth/totp/disable', {
+    request<{ totp_enabled: boolean; passwordless_totp?: boolean }>('/api/auth/totp/disable', {
       method: 'POST',
       body: JSON.stringify({ code }),
     }),
 
-  passkeyList: () => request<PasskeyMeta[]>('/api/passkey'),
-
-  passkeyRegisterBegin: () =>
-    request<{ registration_id: string; options: PublicKeyCredentialCreationOptions }>(
-      '/api/passkey/register/begin',
-      { method: 'POST' },
-    ),
-
-  passkeyRegisterFinish: (registration_id: string, credential: unknown, name?: string) =>
-    request<{ ok: boolean }>('/api/passkey/register/finish', {
+  totpSetPasswordless: (enabled: boolean) =>
+    request<{ totp_enabled: boolean; passwordless_totp: boolean }>('/api/auth/totp/passwordless', {
       method: 'POST',
-      body: JSON.stringify({ registration_id, name, ...(credential as object) }),
+      body: JSON.stringify({ enabled }),
     }),
-
-  passkeyDelete: (id: string) =>
-    request<{ ok: boolean }>('/api/passkey', { method: 'DELETE', body: JSON.stringify({ id }) }),
 
   listBackups: (serverId: string) =>
     request<{ backups: BackupRecord[]; trash?: BackupRecord[]; policy?: BackupPolicy }>(`/api/servers/${serverId}/backups`),
@@ -727,10 +737,19 @@ export const api = {
     return request<FileList>(`/api/servers/${serverId}/files${q}`);
   },
 
-  downloadFile: async (serverId: string, path: string): Promise<Blob> => {
-    const res = await fetch(`/api/servers/${serverId}/files/download?path=${encodeURIComponent(path)}`, {
-      credentials: 'include',
-    });
+  downloadFile: async (
+    serverId: string,
+    path: string,
+    onProgress?: (loaded: number, total: number) => void,
+  ): Promise<Blob> => {
+    if (isMock()) {
+      throw new ApiError(409, 'File downloads are unavailable in demo mode.');
+    }
+    const res = await fetch(
+      `/api/servers/${encodeURIComponent(serverId)}/files/download?path=${encodeURIComponent(path)}`,
+      { credentials: 'include' },
+    );
+    observePanelBuild(res.headers?.get('X-MCM-Build-Commit') ?? null);
     if (!res.ok) {
       let detail = `Download failed (${res.status})`;
       try {
@@ -741,7 +760,67 @@ export const api = {
       }
       throw new ApiError(res.status, detail, detail);
     }
-    return res.blob();
+    const contentLength = Number(res.headers?.get('Content-Length') ?? '0') || 0;
+    if (onProgress && res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      const chunks: BlobPart[] = [];
+      let loaded = 0;
+      onProgress(0, contentLength);
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          chunks.push(value);
+          loaded += value.byteLength;
+          onProgress(loaded, contentLength);
+        }
+      }
+      return new Blob(chunks, {
+        type: res.headers?.get('Content-Type') || 'application/octet-stream',
+      });
+    }
+    const blob = await res.blob();
+    onProgress?.(blob.size, contentLength || blob.size);
+    return blob;
+  },
+
+  downloadFilesAsZip: async (
+    serverId: string,
+    paths: string[],
+    name?: string,
+  ): Promise<{ blob: Blob; filename: string }> => {
+    if (isMock()) {
+      throw new ApiError(409, 'Zip downloads are unavailable in demo mode.');
+    }
+    const res = await authenticatedFetch(
+      `/api/servers/${encodeURIComponent(serverId)}/files/download-zip`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(name ? { paths, name } : { paths }),
+      },
+    );
+    observePanelBuild(res.headers?.get('X-MCM-Build-Commit') ?? null);
+    if (!res.ok) {
+      let detail = `Download failed (${res.status})`;
+      let code: string | undefined;
+      try {
+        const body = await res.json();
+        detail = body?.error?.message ?? detail;
+        code = body?.error?.code;
+      } catch {
+        /* non-JSON body */
+      }
+      throw new ApiError(res.status, detail, detail, code);
+    }
+    const headerName = parseContentDispositionFilename(res.headers?.get('Content-Disposition') ?? null);
+    const singleBase = paths.length === 1 ? paths[0].split('/').filter(Boolean).pop() : undefined;
+    const fallback = name
+      ? (name.toLowerCase().endsWith('.zip') ? name : `${name}.zip`)
+      : singleBase
+        ? `${singleBase}.zip`
+        : 'files.zip';
+    return { blob: await res.blob(), filename: headerName || fallback };
   },
 
   uploadFiles: (
@@ -930,6 +1009,7 @@ export interface ImportServerInput {
   ram_mb?: number;
   java_version?: number;
   no_host_port?: boolean;
+  progress_id?: string;
 }
 
 export interface CreateProgress {
@@ -1018,4 +1098,22 @@ export async function uploadWithProgress<T>(
     xhr.onerror = () => reject(new ApiError(0, 'Network error during upload'));
     xhr.send(body);
   });
+}
+
+function parseContentDispositionFilename(headerValue: string | null): string | null {
+  if (!headerValue) return null;
+  const starMatch = headerValue.match(/filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;\r\n]+)/);
+  if (starMatch) {
+    try {
+      const decoded = decodeURIComponent(starMatch[1].trim().replace(/^"(.*)"$/, '$1'));
+      const base = decoded.split(/[\\/]/).pop()?.trim();
+      if (base && base !== '.' && base !== '..') return base;
+    } catch {
+      /* ignore invalid percent-encoding */
+    }
+  }
+  const match = headerValue.match(/filename\s*=\s*"([^"\r\n]+)"|filename\s*=\s*([^;\r\n]+)/);
+  const raw = (match?.[1] ?? match?.[2] ?? '').trim();
+  const base = raw.split(/[\\/]/).pop()?.trim();
+  return base && base !== '.' && base !== '..' ? base : null;
 }

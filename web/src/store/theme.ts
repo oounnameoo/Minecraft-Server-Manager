@@ -9,6 +9,7 @@ export function getSystemTheme(): 'light' | 'dark' {
 }
 
 export function normalizeColorClass(v: string | null | undefined): 'light' | 'dark' {
+  if (v === 'system') return getSystemTheme();
   return v === 'dark' ? 'dark' : 'light';
 }
 

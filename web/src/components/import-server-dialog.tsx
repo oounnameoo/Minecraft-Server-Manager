@@ -33,16 +33,26 @@ export function ImportServerDialog({ onImported }: { onImported: (server: Server
   const [privateServer, setPrivateServer] = useState(false);
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState(0);
+  const [extractProgress, setExtractProgress] = useState<number | null>(null);
+  const [extractTitle, setExtractTitle] = useState<string | null>(null);
+  const [extractDetail, setExtractDetail] = useState<string>('');
+  const [extractBytes, setExtractBytes] = useState<{ loaded: number; total: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   function startImport() {
     setFile(null); setName(''); setServerType('exported'); setVersion(''); setBuild(''); setRam(''); setJava('');
-    setPrivateServer(false); setError(null); setProgress(0); setOpen(true);
+    setPrivateServer(false); setError(null); setProgress(0);
+    setExtractProgress(null); setExtractTitle(null); setExtractDetail(''); setExtractBytes(null);
+    setOpen(true);
   }
 
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (!file || busy) return;
+    const progressId =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
     const settings: ImportServerInput = {
       name: name.trim() || undefined,
       server_type: serverType === 'exported' ? undefined : serverType as ServerType,
@@ -51,17 +61,43 @@ export function ImportServerDialog({ onImported }: { onImported: (server: Server
       ram_mb: ram ? Number(ram) : undefined,
       java_version: java ? Number(java) : undefined,
       no_host_port: privateServer,
+      progress_id: progressId,
     };
     setBusy(true); setError(null); setProgress(0);
+    setExtractProgress(null); setExtractTitle(null); setExtractDetail(''); setExtractBytes(null);
+    let polling = false;
+    let pollTimer: number | null = null;
+    const startExtractPoll = () => {
+      if (polling) return;
+      polling = true;
+      pollTimer = window.setInterval(() => {
+        if (!polling) return;
+        void api.createProgress(progressId).then(({ progress: p }) => {
+          if (!polling || !p) return;
+          if (p.percent !== null && p.percent !== undefined) setExtractProgress(p.percent);
+          if (p.stage_title) setExtractTitle(p.stage_title);
+          setExtractDetail(p.detail || '');
+          if (p.total_bytes > 0) {
+            setExtractBytes({ loaded: p.loaded_bytes, total: p.total_bytes });
+          }
+        }).catch(() => {});
+      }, 350);
+    };
     try {
       const server = await api.importServer(file, settings, (loaded, total) => {
-        if (total > 0) setProgress(Math.min(100, Math.round(loaded / total * 100)));
+        if (total > 0) {
+          const pct = Math.min(100, Math.round(loaded / total * 100));
+          setProgress(pct);
+          if (pct >= 100) startExtractPoll();
+        }
       });
       setOpen(false);
       onImported(server);
     } catch (err) {
       setError(err instanceof ApiError ? err.detail : 'Could not import the server. Check your connection and available storage, then try again.');
     } finally {
+      polling = false;
+      if (pollTimer !== null) window.clearInterval(pollTimer);
       setBusy(false);
     }
   }
@@ -93,7 +129,22 @@ export function ImportServerDialog({ onImported }: { onImported: (server: Server
             <label className="flex items-start gap-3 text-sm"><input type="checkbox" className="mt-1 h-4 w-4 accent-primary" checked={privateServer} onChange={(event) => setPrivateServer(event.target.checked)} /><span>Keep server private<span className="mt-1 block text-xs text-muted-foreground">Use the internal container network without publishing a game port.</span></span></label>
           </fieldset>
           <p className="text-xs text-muted-foreground">The server stays stopped after import. A free game port is assigned unless private. Configure additional ports in server settings.</p>
-          {busy && <div role="status" aria-live="polite"><ProgressBar value={progress === 100 ? null : progress} label={progress === 100 ? 'Importing server files…' : 'Uploading server ZIP…'} /><p className="mt-2 text-xs text-muted-foreground">Keep this window open until the import finishes.</p></div>}
+          {busy && (
+            <div role="status" aria-live="polite">
+              <ProgressBar
+                value={progress === 100 ? extractProgress : progress}
+                label={progress === 100 ? (extractTitle || 'Importing server files…') : 'Uploading server ZIP…'}
+                subtext={
+                  progress === 100
+                    ? (extractBytes && extractBytes.total > 0
+                        ? `${(extractBytes.loaded / (1024 * 1024)).toFixed(1)} MB / ${(extractBytes.total / (1024 * 1024)).toFixed(1)} MB${extractDetail ? ` • ${extractDetail}` : ''}`
+                        : extractDetail || undefined)
+                    : undefined
+                }
+              />
+              <p className="mt-2 text-xs text-muted-foreground">Keep this window open until the import finishes.</p>
+            </div>
+          )}
           {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
           <div className="flex flex-wrap justify-end gap-2 border-t pt-4"><Button type="button" variant="outline" disabled={busy} onClick={() => setOpen(false)}>Cancel</Button><Button type="submit" disabled={!file || busy}>{busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}{busy ? 'Importing…' : 'Import server'}</Button></div>
         </form>

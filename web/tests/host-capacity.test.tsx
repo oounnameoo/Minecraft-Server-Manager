@@ -53,6 +53,14 @@ describe('Host resources', () => {
     expect(screen.getByText('14.8%')).toBeInTheDocument();
   });
 
+  it('labels the native runtime the Rust backend reports instead of calling it Docker', async () => {
+    vi.spyOn(api, 'hostCapacity').mockResolvedValue({ ...capacity, runtime: 'native' });
+    render(<HostCapacity />);
+
+    expect(await screen.findByText('Native host')).toBeInTheDocument();
+    expect(screen.queryByText('Docker host')).not.toBeInTheDocument();
+  });
+
   it('preserves known usage when host capacity is not reported', async () => {
     vi.spyOn(api, 'hostCapacity').mockResolvedValue({ ...capacity, runtime: 'podman', cpu_cores: 0, memory_total_bytes: 0, usage: { ...capacity.usage!, cpu_percent: null } });
     render(<HostCapacity />);

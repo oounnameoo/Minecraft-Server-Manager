@@ -20,7 +20,7 @@ describe('modlist text export', () => {
 
     expect(result.filename).toBe('Fabric-Survival-modlist.txt');
     expect(result.content).toBe([
-      'Minecraft Container Manager — Mod list',
+      'Minecraft Server Manager — Mod list',
       'Server: Fabric Survival',
       'Minecraft: 1.21.1',
       'Server type: fabric',
@@ -53,7 +53,7 @@ describe('modlist text export', () => {
     });
 
     expect(result.filename).toBe('Fabric-Survival-pluginlist.txt');
-    expect(result.content).toContain('Minecraft Container Manager — Plugin list');
+    expect(result.content).toContain('Minecraft Server Manager — Plugin list');
     expect(result.content).toContain('Total plugins: 4 (3 enabled, 1 disabled)');
     expect(result.content).toContain('Source: Hangar\n  Project: https://hangar.papermc.io/pop4959/Chunky');
     expect(result.content).toContain('Source: SpigotMC\n  Project: https://www.spigotmc.org/resources/28140');

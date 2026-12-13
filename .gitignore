@@ -28,6 +28,7 @@ __pycache__/
 .idea/
 .vscode/
 .codex/
+.agents/
 /internal/web/dist/*
 !/internal/web/dist/index.html
 

@@ -191,8 +191,10 @@ export function ServerSettings({
       });
       if (updated.needs_rebuild) {
         setSavedNotice('Settings saved. Container rebuild required for memory and container settings to take effect.');
+      } else if (updated.state === 'running') {
+        setSavedNotice('Settings saved. Server restarted and DNS record synced.');
       } else {
-        setSavedNotice('Settings saved successfully.');
+        setSavedNotice('Settings saved and DNS record synced.');
       }
       onSaved(updated);
     } catch (err) {

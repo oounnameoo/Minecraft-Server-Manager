@@ -30,10 +30,17 @@ describe('theme store', () => {
     expect(getSystemTheme()).toBe('dark');
   });
 
-  it('normalizeColorClass maps dark and anything else', () => {
+  it('normalizeColorClass maps dark, follows the OS for system, and defaults to light', () => {
     expect(normalizeColorClass('dark')).toBe('dark');
-    expect(normalizeColorClass('system')).toBe('light');
     expect(normalizeColorClass(null)).toBe('light');
+    expect(normalizeColorClass('bogus')).toBe('light');
+
+    const spy = vi.spyOn(window, 'matchMedia');
+    spy.mockReturnValue({ matches: true } as MediaQueryList);
+    expect(normalizeColorClass('system')).toBe('dark');
+    spy.mockReturnValue({ matches: false } as MediaQueryList);
+    expect(normalizeColorClass('system')).toBe('light');
+    spy.mockRestore();
   });
 
   it('setClass toggles the dark class on the document element', () => {

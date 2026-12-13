@@ -17,8 +17,18 @@ services:
       MCM_BACKUP_DIR: /var/lib/mcm/backups
       MCM_DB_PATH: /var/lib/mcm/mcm.db
       MCM_PORT_RANGE: "25565-25575"
-      MCM_HTTP_ONLY: "${MCM_HTTP_ONLY:-true}"
+      MCM_HTTP_ONLY: "${MCM_HTTP_ONLY:-false}"
+      MCM_TLS_REDIRECT: "${MCM_TLS_REDIRECT:-true}"
+      MCM_TLS_CERT: "${MCM_TLS_CERT:-}"
+      MCM_TLS_KEY: "${MCM_TLS_KEY:-}"
+      MCM_TLS_SANS: "${MCM_TLS_SANS:-}"
+      MCM_HOST_MEMORY_MB: "${MCM_HOST_MEMORY_MB:-}"
       MCM_SESSION_SECRET: "${MCM_SESSION_SECRET:-}"
+      MCM_LINK_DIR: "${MCM_LINK_DIR:-}"
+      MCM_LINK_PEER_NAME: "${MCM_LINK_PEER_NAME:-Steam Server Manager}"
+      MCM_LINK_PEER_URL: "${MCM_LINK_PEER_URL:-}"
+      MCM_LINK_PEER_PORT: "${MCM_LINK_PEER_PORT:-8443}"
+      MCM_LINK_SECRET: "${MCM_LINK_SECRET:-}"
 
 volumes:
   mcm-data:

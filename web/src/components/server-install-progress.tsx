@@ -41,9 +41,22 @@ export function ServerInstallProgress({
       }
     });
 
+    // Fallback poll in case a reverse proxy buffers SSE
+    const pollTimer = window.setInterval(() => {
+      void api
+        .getTaskProgress(serverId)
+        .then((res) => {
+          if (!cancelled && res.active && res.progress) {
+            setProgress(res.progress);
+          }
+        })
+        .catch(() => {});
+    }, 1500);
+
     return () => {
       cancelled = true;
       unsub();
+      window.clearInterval(pollTimer);
     };
   }, [serverId]);
 
